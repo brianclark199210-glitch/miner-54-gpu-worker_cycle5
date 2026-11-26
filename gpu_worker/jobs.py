@@ -1,0 +1,242 @@
+"""Cycle 2 job records.
+
+A round is eleven jobs: five faces (50%), one screen replay (25%), and five
+voice clips (25%). Each job names a file id. The bytes stay on the file API.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from typing import Any, Mapping
+
+
+FACE_TYPES = (
+    "background_in",
+    "background_out",
+    "lighting_edit+expression_edit",
+    "lighting_edit+pose_edit",
+    "pose_edit+expression_edit",
+)
+INTENSITIES = ("light", "medium", "far")
+
+VOICE_TYPES = ("neutral", "surprised", "excited", "angry", "whisper")
+NOISE_LEVELS = ("none", "light", "high")
+
+SCREEN_DEVICES = ("phone", "tablet", "laptop", "monitor", "tv")
+SCREEN_CUES = (
+    "moire_pixel_grid",
+    "screen_glare_hotspots",
+    "perspective_keystone_distortion",
+    "gamma_contrast_shift",
+    "edge_crop_cues",
+)
+
+# face and screen are image files. voice is a WAV. Nothing else is a worker job.
+JOB_KINDS = ("face", "screen", "voice")
+
+# Used when the producer does not pass the validator's own prompt text.
+FACE_DEFAULT_DETAIL = {
+    "background_in": (
+        "Place the same person in a different indoor room. "
+        "Passport-style head-and-shoulders portrait."
+    ),
+    "background_out": (
+        "Place the same person outdoors. "
+        "Passport-style head-and-shoulders portrait."
+    ),
+    "lighting_edit+expression_edit": (
+        "Change the lighting and the facial expression. Keep the same person."
+    ),
+    "lighting_edit+pose_edit": (
+        "Change the lighting and the head pose. Keep the same person."
+    ),
+    "pose_edit+expression_edit": (
+        "Change the head pose and the facial expression. Keep the same person."
+    ),
+}
+
+VOICE_DEFAULT_DETAIL = {
+    "neutral": "Speak in a clear conversational delivery. Do not add an emotion.",
+    "surprised": "Speak with a sudden pitch rise and a surprised onset. Do not change the words.",
+    "excited": "Speak faster and brighter, with the energy held up. This is not surprise.",
+    "angry": "Speak louder and pressed, with harder consonants. This is not excited.",
+    "whisper": "Speak breathy and quiet, with very little pitch. The words must stay intelligible.",
+}
+
+NOISE_DEFAULT_DETAIL = {
+    "none": "No background noise. The voice is clean, as in a quiet room.",
+    "light": "Light background noise under the voice. The words stay easy to hear.",
+    "high": "High background noise under the voice. The words stay intelligible.",
+}
+
+SCREEN_CUE_DETAIL = {
+    "moire_pixel_grid": "Moiré / pixel grid from the screen subpixels",
+    "screen_glare_hotspots": "Specular glare hotspots on the display",
+    "perspective_keystone_distortion": "Keystone distortion from an off-angle camera",
+    "gamma_contrast_shift": "Gamma and contrast shift of a photographed display",
+    "edge_crop_cues": "Bezel, border, or crop cues from the screen",
+}
+
+# Phrases the validator puts in the screen prompt. The cue keys themselves are
+# not always on the wire.
+_CUE_PHRASES = {
+    "moire_pixel_grid": ("moire", "moiré", "pixel grid"),
+    "screen_glare_hotspots": ("glare", "hotspot"),
+    "perspective_keystone_distortion": ("keystone", "perspective"),
+    "gamma_contrast_shift": ("gamma", "contrast shift"),
+    "edge_crop_cues": ("edge", "crop", "bezel"),
+}
+
+
+def cues_mentioned(text: str) -> list[str]:
+    """Pull known cue keys out of a validator prompt, in stable order."""
+    haystack = (text or "").lower()
+    found = []
+    for cue in SCREEN_CUES:
+        names = (cue.replace("_", " "),) + _CUE_PHRASES[cue]
+        if any(name in haystack for name in names):
+            found.append(cue)
+    return found
+
+
+class JobError(ValueError):
+    """The job record does not match the Cycle 2 contract."""
+
+
+def make_job_id(challenge_id: str, kind: str, slot: str) -> str:
+    """Stable id so a miner retry does not enqueue the same slot twice."""
+    raw = f"{challenge_id}:{kind}:{slot}".encode()
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _need(spec: Mapping[str, Any], key: str) -> Any:
+    if key not in spec or spec[key] in (None, ""):
+        raise JobError(f"missing {key}")
+    return spec[key]
+
+
+def _as_str_list(value: Any, name: str) -> list[str]:
+    if not isinstance(value, (list, tuple)) or not value:
+        raise JobError(f"{name} must be a non-empty list")
+    out = []
+    for item in value:
+        text = str(item).strip()
+        if not text:
+            raise JobError(f"{name} contains an empty entry")
+        out.append(text)
+    return out
+
+
+def normalize_spec(kind: str, spec: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return a spec the worker can run, or raise JobError."""
+    raw = dict(spec or {})
+    if kind == "face":
+        variation = str(_need(raw, "variation_type")).strip()
+        intensity = str(_need(raw, "intensity")).strip()
+        if variation not in FACE_TYPES:
+            raise JobError(f"unknown face variation {variation!r}")
+        if intensity not in INTENSITIES:
+            raise JobError(f"face intensity must be one of {INTENSITIES}")
+        detail = str(raw.get("detail") or FACE_DEFAULT_DETAIL[variation]).strip()
+        description = str(raw.get("description") or "").strip()
+        return {
+            "variation_type": variation,
+            "intensity": intensity,
+            "description": description,
+            "detail": detail,
+        }
+    if kind == "screen":
+        device = str(raw.get("device") or "phone").strip()
+        if device not in SCREEN_DEVICES:
+            raise JobError(f"unknown screen device {device!r}")
+        if raw.get("cues"):
+            cues = _as_str_list(raw.get("cues"), "cues")
+            if len(cues) < 2:
+                raise JobError("screen jobs need at least two cues")
+            unknown = [cue for cue in cues if cue not in SCREEN_CUES]
+            if unknown:
+                raise JobError(f"unknown screen cues: {unknown}")
+        else:
+            cues = []
+        detail = str(raw.get("detail") or "").strip()
+        if not cues:
+            cues = cues_mentioned(detail)
+        if len(cues) < 2 and not detail:
+            raise JobError("screen jobs need at least two cues or the screen prompt")
+        if not detail and cues:
+            cue_text = "; ".join(SCREEN_CUE_DETAIL[cue] for cue in cues)
+            detail = (
+                f"Photograph the same face shown on a {device} screen. "
+                f"The capture must show these cues: {cue_text}. "
+                "The face stays large enough to match the seed."
+            )
+        return {
+            "variation_type": "screen_replay",
+            "intensity": "medium",
+            "device": device,
+            "cues": cues,
+            "description": str(raw.get("description") or "").strip(),
+            "detail": detail,
+        }
+    if kind == "voice":
+        variation = str(_need(raw, "variation_type")).strip()
+        noise = str(_need(raw, "noise")).strip()
+        if variation not in VOICE_TYPES:
+            raise JobError(f"unknown voice variation {variation!r}")
+        if noise not in NOISE_LEVELS:
+            raise JobError(f"noise must be one of {NOISE_LEVELS}")
+        language = str(raw.get("language") or "en").strip().lower()
+        if language not in {"en", "es"}:
+            raise JobError("language must be en or es")
+        target_text = str(raw.get("target_text") or "").strip()
+        words = raw.get("target_words") or []
+        if not target_text and words:
+            target_text = " ".join(str(word) for word in words).strip()
+        if not target_text:
+            raise JobError("voice jobs need target_text or target_words")
+        style = str(raw.get("detail") or VOICE_DEFAULT_DETAIL[variation]).strip()
+        noise_line = NOISE_DEFAULT_DETAIL[noise]
+        return {
+            "variation_type": variation,
+            "noise": noise,
+            "language": language,
+            "target_text": target_text,
+            "target_words": [str(word) for word in words],
+            "detail": f"{style} {noise_line}",
+        }
+    raise JobError(f"gpu-worker only accepts image and voice jobs, not {kind!r}")
+
+
+def build_job(
+    *,
+    challenge_id: str,
+    kind: str,
+    input_file_id: str,
+    spec: Mapping[str, Any] | None = None,
+    slot: str | None = None,
+    job_id: str | None = None,
+) -> dict[str, Any]:
+    """Validate and return a queue record. File bytes are not included."""
+    if kind not in JOB_KINDS:
+        raise JobError(f"unknown job kind {kind!r}")
+    if not challenge_id or not str(challenge_id).strip():
+        raise JobError("challenge_id is required")
+    if not input_file_id or not str(input_file_id).strip():
+        raise JobError("input_file_id is required")
+    clean = normalize_spec(kind, spec)
+    if slot is None:
+        if kind == "face":
+            slot = clean["variation_type"]
+        elif kind == "voice":
+            slot = clean["variation_type"]
+        else:
+            slot = "screen_replay"
+    return {
+        "id": job_id or make_job_id(str(challenge_id).strip(), kind, slot),
+        "kind": kind,
+        "challenge_id": str(challenge_id).strip(),
+        "input_file_id": str(input_file_id).strip(),
+        "spec": clean,
+        "created_at": int(time.time()),
+    }

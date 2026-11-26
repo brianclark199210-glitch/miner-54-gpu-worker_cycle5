@@ -1,0 +1,266 @@
+"""GPU engines.
+
+Image jobs call the MIID miner stack (FLUX on CUDA) when GW_IMAGE_ENGINE=miid.
+Voice jobs run the operator's CUDA command, then this process mixes the
+background-noise level the validator assigned. GW_IMAGE_ENGINE=stub only
+exists so the queue can be tested without a GPU.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import math
+import random
+import shlex
+import struct
+import subprocess
+import sys
+import wave
+from pathlib import Path
+from typing import Any
+
+from gpu_worker.config import Settings
+
+log = logging.getLogger("gpu_worker.engines")
+
+NOISE_AMPLITUDE = {
+    "none": 0.0,
+    "light": 0.03,
+    "high": 0.16,
+}
+
+
+class EngineError(RuntimeError):
+    pass
+
+
+class ImageEngine:
+    name = "image"
+
+    def generate(self, image_bytes: bytes, spec: dict[str, Any]) -> bytes:
+        raise NotImplementedError
+
+
+class VoiceEngine:
+    name = "voice"
+
+    def generate(self, wav_bytes: bytes, spec: dict[str, Any]) -> bytes:
+        raise NotImplementedError
+
+
+class StubImageEngine(ImageEngine):
+    """Returns the seed bytes. Results are tagged engine=stub and must not be submitted."""
+
+    name = "stub"
+
+    def generate(self, image_bytes: bytes, spec: dict[str, Any]) -> bytes:
+        if not image_bytes:
+            raise EngineError("empty seed image")
+        return image_bytes
+
+
+class StubVoiceEngine(VoiceEngine):
+    name = "stub"
+
+    def generate(self, wav_bytes: bytes, spec: dict[str, Any]) -> bytes:
+        tone = _tone_wav(text=spec.get("target_text") or "", variation=spec["variation_type"])
+        if spec.get("apply_noise", True):
+            return mix_noise(tone, spec["noise"])
+        return tone
+
+
+class MiidImageEngine(ImageEngine):
+    """One variation per call. The MIID pipeline stays loaded between jobs."""
+
+    name = "miid"
+
+    def __init__(self, settings: Settings):
+        root = Path(settings.miid_subnet_root)
+        if not root.is_dir():
+            raise EngineError(f"MIID_SUBNET_ROOT is not a directory: {root}")
+        root_str = str(root)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+        try:
+            import torch
+        except ImportError as exc:
+            raise EngineError(
+                "torch is not installed. Run the worker from the miner virtualenv."
+            ) from exc
+        if settings.flux_device == "cuda" and not torch.cuda.is_available():
+            raise EngineError(
+                "FLUX_DEVICE=cuda but this process cannot see a CUDA device. "
+                "Check the NVIDIA driver on the VPS."
+            )
+        if torch.cuda.is_available():
+            log.info("CUDA device: %s", torch.cuda.get_device_name(0))
+        from MIID.miner.generate_variations import generate_variations
+
+        self._generate = generate_variations
+        log.info("image engine=miid device=%s", settings.flux_device)
+
+    def generate(self, image_bytes: bytes, spec: dict[str, Any]) -> bytes:
+        from PIL import Image
+
+        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        request = {
+            "type": spec["variation_type"],
+            "intensity": spec.get("intensity") or "medium",
+            "description": spec.get("description") or "",
+            "detail": spec.get("detail") or "",
+        }
+        results = self._generate(image, [request])
+        if not results:
+            raise EngineError("MIID returned no image")
+        out = io.BytesIO()
+        results[0]["image"].save(out, format="PNG")
+        return out.getvalue()
+
+
+class MissingVoiceEngine(VoiceEngine):
+    """Image jobs can run before a voice command is configured."""
+
+    name = "unconfigured"
+
+    def generate(self, wav_bytes: bytes, spec: dict[str, Any]) -> bytes:
+        raise EngineError(
+            "voice engine is not configured. Set GW_VOICE_COMMAND to the CUDA clone command."
+        )
+
+
+class CommandVoiceEngine(VoiceEngine):
+    """Run a CUDA voice clone command supplied by the operator.
+
+    Placeholders: {ref} {out} {text_file} {variation_type} {noise} {language}.
+    The spoken text is written to {text_file}. It is not placed on the command line.
+    """
+
+    name = "command"
+
+    def __init__(self, settings: Settings):
+        if not settings.voice_command.strip():
+            raise EngineError("GW_VOICE_COMMAND is empty")
+        self.template = settings.voice_command
+        self.timeout = settings.voice_timeout_seconds
+        self.apply_noise = settings.voice_apply_noise
+
+    def generate(self, wav_bytes: bytes, spec: dict[str, Any]) -> bytes:
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="gw-voice-") as folder:
+            root = Path(folder)
+            ref = root / "ref.wav"
+            out = root / "out.wav"
+            text = root / "text.txt"
+            ref.write_bytes(wav_bytes)
+            text.write_text(spec["target_text"], encoding="utf-8")
+            rendered = self.template.format(
+                ref=str(ref),
+                out=str(out),
+                text_file=str(text),
+                variation_type=spec["variation_type"],
+                noise=spec["noise"],
+                language=spec["language"],
+            )
+            argv = shlex.split(rendered)
+            log.info("voice command: %s", " ".join(argv))
+            try:
+                completed = subprocess.run(
+                    argv,
+                    check=False,
+                    timeout=self.timeout,
+                    capture_output=True,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise EngineError(f"voice command timed out after {self.timeout}s") from exc
+            if completed.returncode != 0:
+                err = completed.stderr.decode("utf-8", "replace")[-500:]
+                raise EngineError(f"voice command exited {completed.returncode}: {err}")
+            if not out.is_file():
+                raise EngineError("voice command did not write {out}")
+            audio = out.read_bytes()
+        if self.apply_noise:
+            audio = mix_noise(audio, spec["noise"])
+        return audio
+
+
+def build_engines(settings: Settings) -> tuple[ImageEngine, VoiceEngine]:
+    if settings.image_engine == "stub":
+        image: ImageEngine = StubImageEngine()
+    elif settings.image_engine == "miid":
+        image = MiidImageEngine(settings)
+    else:
+        raise EngineError(f"unknown GW_IMAGE_ENGINE {settings.image_engine!r}")
+
+    if settings.voice_command:
+        voice: VoiceEngine = CommandVoiceEngine(settings)
+    elif settings.image_engine == "stub":
+        voice = StubVoiceEngine()
+    else:
+        voice = MissingVoiceEngine()
+    return image, voice
+
+
+def mix_noise(wav_bytes: bytes, level: str) -> bytes:
+    """Mix a noise floor under a 16-bit PCM WAV. Other encodings pass through."""
+    amplitude = NOISE_AMPLITUDE.get(level)
+    if amplitude is None:
+        raise EngineError(f"unknown noise level {level!r}")
+    if amplitude == 0.0:
+        return wav_bytes
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as src:
+            channels = src.getnchannels()
+            width = src.getsampwidth()
+            rate = src.getframerate()
+            frames = src.readframes(src.getnframes())
+    except wave.Error:
+        log.warning("voice output is not PCM WAV; noise level %s was not applied", level)
+        return wav_bytes
+    if width != 2 or not frames:
+        log.warning("voice output is not 16-bit PCM; noise level %s was not applied", level)
+        return wav_bytes
+    count = len(frames) // 2
+    samples = list(struct.unpack("<" + "h" * count, frames))
+    rng = random.Random(level)
+    mixed = []
+    for sample in samples:
+        noise = int(rng.uniform(-1.0, 1.0) * amplitude * 32767)
+        mixed.append(max(-32768, min(32767, sample + noise)))
+    out = io.BytesIO()
+    with wave.open(out, "wb") as dst:
+        dst.setnchannels(channels)
+        dst.setsampwidth(2)
+        dst.setframerate(rate)
+        dst.writeframes(struct.pack("<" + "h" * len(mixed), *mixed))
+    return out.getvalue()
+
+
+def _tone_wav(text: str, variation: str, seconds: float = 0.4) -> bytes:
+    """Short audible stub so tests can tell variations apart. Not a voice clone."""
+    rate = 16000
+    freq = {
+        "neutral": 220.0,
+        "surprised": 330.0,
+        "excited": 440.0,
+        "angry": 180.0,
+        "whisper": 520.0,
+    }.get(variation, 240.0)
+    gain = 0.08 if variation == "whisper" else 0.25
+    n = int(rate * seconds)
+    samples = []
+    for i in range(n):
+        value = int(gain * 32767 * math.sin(2 * math.pi * freq * (i / rate)))
+        samples.append(value)
+    # Fold a bit of the prompt in so identical styles with different text differ.
+    salt = sum(text.encode("utf-8")) % 50
+    if samples:
+        samples[0] = salt
+    out = io.BytesIO()
+    with wave.open(out, "wb") as dst:
+        dst.setnchannels(1)
+        dst.setsampwidth(2)
+        dst.setframerate(rate)
+        dst.writeframes(struct.pack("<" + "h" * len(samples), *samples))
+    return out.getvalue()

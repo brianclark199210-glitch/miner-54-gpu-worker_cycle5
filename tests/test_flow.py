@@ -1,0 +1,234 @@
+"""Queue priority, file download, and one stub round."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import threading
+import unittest
+import wave
+from dataclasses import replace
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from gpu_worker.client import WorkerClient
+from gpu_worker.config import PROCESSING_KEY, QUEUE_KEYS, Settings
+from gpu_worker.engines import StubImageEngine, StubVoiceEngine, mix_noise
+from gpu_worker.fileclient import FileClient
+from gpu_worker.fileserver import FileStore, make_handler
+from gpu_worker.jobs import JobError, build_job
+from gpu_worker.queue import JobQueue
+from gpu_worker.worker import run_once
+from tests.support import FakeRedis
+
+
+def _wav_bytes() -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(8000)
+        handle.writeframes(b"\x00\x10" * 200)
+    return buffer.getvalue()
+
+
+class FlowTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.id().replace(".", "_"))
+        # Unique directory under the workspace so the test can write.
+        root = Path(__file__).resolve().parents[1] / "data" / "test-files" / self.tmp.name
+        root.mkdir(parents=True, exist_ok=True)
+        self.root = root
+        self.settings = replace(
+            Settings.from_env(),
+            file_api_token="test-token",
+            file_root=str(root),
+            file_api_host="127.0.0.1",
+            file_api_port=0,
+            max_upload_bytes=5_000_000,
+            visibility_seconds=10,
+            max_attempts=2,
+            image_engine="stub",
+            result_ttl_seconds=3600,
+        )
+        self.store = FileStore(root)
+        self.httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(self.store, self.settings),
+        )
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.settings = replace(self.settings, file_api_url=f"http://127.0.0.1:{self.port}")
+        self.redis = FakeRedis()
+        self.queue = JobQueue(self.redis, self.settings)
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def test_file_roundtrip_and_auth(self):
+        client = FileClient(self.settings.file_api_url, self.settings.file_api_token)
+        meta = client.put(b"seed-bytes", "image/png", filename="seed.png")
+        data, content_type = client.get(meta["file_id"])
+        self.assertEqual(data, b"seed-bytes")
+        self.assertEqual(content_type, "image/png")
+        request = Request(self.settings.file_api_url + "/v1/files/" + meta["file_id"])
+        with self.assertRaises(HTTPError) as raised:
+            urlopen(request, timeout=5)
+        self.assertEqual(raised.exception.code, 401)
+        raised.exception.close()
+        with urlopen(self.settings.file_api_url + "/health", timeout=5) as response:
+            self.assertEqual(json.loads(response.read())["ok"], True)
+
+    def test_face_queue_is_ahead_of_voice(self):
+        voice = build_job(
+            challenge_id="c1",
+            kind="voice",
+            input_file_id="a" * 32,
+            spec={
+                "variation_type": "whisper",
+                "noise": "high",
+                "target_text": "hello",
+            },
+        )
+        face = build_job(
+            challenge_id="c1",
+            kind="face",
+            input_file_id="b" * 32,
+            spec={"variation_type": "background_out", "intensity": "far"},
+        )
+        early = build_job(
+            challenge_id="c1",
+            kind="face",
+            input_file_id="b" * 32,
+            spec={"variation_type": "background_in", "intensity": "light"},
+        )
+        self.queue.enqueue(early)
+        self.queue.enqueue(voice)
+        self.queue.enqueue(face)
+        again = self.queue.enqueue(early)
+        self.assertEqual(again, early["id"])
+        self.assertEqual(len(self.redis.lists[QUEUE_KEYS["face"]]), 2)
+        first = self.queue.claim_next("worker-a")
+        second = self.queue.claim_next("worker-a")
+        third = self.queue.claim_next("worker-a")
+        self.assertEqual(first["spec"]["variation_type"], "background_in")
+        self.assertEqual(second["spec"]["variation_type"], "background_out")
+        self.assertEqual(third["kind"], "voice")
+        self.assertIsNone(self.queue.claim_next("worker-a"))
+
+    def test_rejects_a_screen_with_one_cue(self):
+        with self.assertRaises(JobError):
+            build_job(
+                challenge_id="c1",
+                kind="screen",
+                input_file_id="c" * 32,
+                spec={"device": "phone", "cues": ["moire_pixel_grid"]},
+            )
+
+    def test_stalled_job_is_requeued(self):
+        job = build_job(
+            challenge_id="c1",
+            kind="face",
+            input_file_id="d" * 32,
+            spec={"variation_type": "background_in", "intensity": "medium"},
+        )
+        self.queue.enqueue(job)
+        claimed = self.queue.claim_next("worker-a")
+        self.redis.hset(f"gw:job:{claimed['id']}", mapping={"claimed_at": "1", "attempt": "1"})
+        requeued = self.queue.reap("worker-b")
+        self.assertEqual(requeued, 1)
+        self.assertEqual(self.redis.lrange(PROCESSING_KEY, 0, -1), [])
+        again = self.queue.claim_next("worker-b")
+        self.assertEqual(again["id"], claimed["id"])
+        self.assertEqual(again["attempt"], 2)
+
+    def test_stub_round_downloads_and_finishes_faces_first(self):
+        client = WorkerClient(self.redis, self.settings)
+        faces = [
+            {"variation_type": "background_in", "intensity": "light"},
+            {"variation_type": "background_out", "intensity": "far"},
+        ]
+        voices = [
+            {
+                "variation_type": "neutral",
+                "noise": "none",
+                "target_text": "one two",
+                "language": "en",
+            },
+            {
+                "variation_type": "angry",
+                "noise": "high",
+                "target_text": "one two",
+                "language": "en",
+            },
+        ]
+        screen = {"device": "laptop", "cues": ["moire_pixel_grid", "edge_crop_cues"]}
+        job_ids = client.submit_round(
+            challenge_id="round-1",
+            image=b"\x89PNG-seed",
+            face_requests=faces,
+            screen_request=screen,
+            wav=_wav_bytes(),
+            voice_requests=voices,
+        )
+        self.assertEqual(len(job_ids), 5)
+        files = FileClient(self.settings.file_api_url, self.settings.file_api_token)
+        finished = []
+        seen = set()
+        for _ in range(5):
+            self.assertTrue(
+                run_once(
+                    self.queue,
+                    files,
+                    StubImageEngine(),
+                    StubVoiceEngine(),
+                    self.settings,
+                )
+            )
+            for job_id in job_ids:
+                if job_id in seen:
+                    continue
+                result = self.queue.get_result(job_id)
+                if not result:
+                    continue
+                seen.add(job_id)
+                finished.append(result["kind"])
+                self.assertEqual(result["status"], "done")
+                if result["kind"] in {"face", "screen"}:
+                    body, content_type = files.get(result["output_file_id"])
+                    self.assertEqual(body, b"\x89PNG-seed")
+                    self.assertEqual(content_type, "image/png")
+                if result["kind"] == "voice":
+                    body, content_type = files.get(result["output_file_id"])
+                    self.assertEqual(content_type, "audio/wav")
+                    self.assertGreater(len(body), 40)
+        self.assertEqual(finished, ["face", "face", "screen", "voice", "voice"])
+        with self.assertRaises(RuntimeError):
+            client.fetch(self.queue.get_result(job_ids[0]))
+
+    def test_noise_changes_a_pcm_wav(self):
+        clean = _wav_bytes()
+        self.assertEqual(mix_noise(clean, "none"), clean)
+        self.assertNotEqual(mix_noise(clean, "high"), clean)
+
+    def test_worker_rejects_grade_jobs(self):
+        with self.assertRaises(JobError):
+            build_job(
+                challenge_id="c1",
+                kind="grade_face",
+                input_file_id="e" * 32,
+                spec={"mode": "break"},
+            )
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("FILE_API_TOKEN", "test-token")
+    unittest.main()

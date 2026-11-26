@@ -1,0 +1,34 @@
+# Redis and the file API. The CUDA worker stays on the host so it can see the GPU
+# and the miner virtualenv. Do not publish Redis or the file API past localhost
+# unless the token and the network are locked down.
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+
+  file-api:
+    image: python:3.11-slim
+    working_dir: /app
+    volumes:
+      - ./:/app
+      - file-data:/data/files
+    environment:
+      PYTHONUNBUFFERED: "1"
+      FILE_ROOT: /data/files
+      FILE_API_TOKEN: ${FILE_API_TOKEN:?set FILE_API_TOKEN}
+      FILE_API_HOST: 0.0.0.0
+      FILE_API_PORT: "8088"
+    command: ["python", "-m", "gpu_worker", "file-api"]
+    ports:
+      - "127.0.0.1:8088:8088"
+    depends_on:
+      - redis
+
+volumes:
+  redis-data:
+  file-data:

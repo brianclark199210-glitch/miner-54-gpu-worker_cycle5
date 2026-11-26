@@ -1,0 +1,15 @@
+[Unit]
+Description=Yanez subnet 54 CUDA worker
+After=network.target docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root/bittensor/vegabond/gpu-worker
+EnvironmentFile=/root/bittensor/vegabond/gpu-worker/.env
+ExecStart=/root/bittensor/vegabond/MIID-subnet/miner_env/bin/python -m gpu_worker worker
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
