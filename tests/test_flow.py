@@ -87,6 +87,54 @@ class FlowTest(unittest.TestCase):
         with urlopen(self.settings.file_api_url + "/health", timeout=5) as response:
             self.assertEqual(json.loads(response.read())["ok"], True)
 
+    def test_combined_intensity_is_kept_and_the_stronger_bin_is_used(self):
+        from gpu_worker.jobs import strongest_intensity
+
+        job = build_job(
+            challenge_id="c1",
+            kind="face",
+            input_file_id="seed",
+            spec={"variation_type": "lighting_edit+pose_edit", "intensity": "light+far"},
+        )
+        self.assertEqual(job["spec"]["intensity"], "light+far")
+        self.assertEqual(strongest_intensity("light+far"), "far")
+        self.assertEqual(strongest_intensity("medium+medium"), "medium")
+
+    def test_image_request_keeps_the_miner_type_attribute(self):
+        from gpu_worker.engines import image_request
+
+        request = image_request(
+            {
+                "variation_type": "pose_edit+expression_edit",
+                "intensity": "light+far",
+                "description": "turn the head and change the expression",
+                "detail": "near profile",
+            }
+        )
+        # miner/generate_variations.py reads these with getattr, not dict.get.
+        self.assertEqual(getattr(request, "type", None), "pose_edit+expression_edit")
+        self.assertEqual(request.intensity, "far")
+        self.assertIn("near profile", request.detail)
+
+    def test_file_client_reuses_a_deleted_input(self):
+        from gpu_worker.fileclient import FileClient, FileClientError
+
+        client = FileClient("http://files.example", "token")
+        calls = {"n": 0}
+
+        def request(method, path, data=None, headers=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 200, {"Content-Type": "image/png"}, b"seed-bytes"
+            raise FileClientError(f"{method} {path} failed: 404 not found")
+
+        client._request = request
+        first, kind = client.get("seed-id")
+        second, kind2 = client.get("seed-id")
+        self.assertEqual(first, b"seed-bytes")
+        self.assertEqual(second, b"seed-bytes")
+        self.assertEqual(kind, kind2)
+
     def test_face_queue_is_ahead_of_voice(self):
         voice = build_job(
             challenge_id="c1",
@@ -123,6 +171,42 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(second["spec"]["variation_type"], "background_out")
         self.assertEqual(third["kind"], "voice")
         self.assertIsNone(self.queue.claim_next("worker-a"))
+
+    def test_an_open_challenge_finishes_before_a_newer_face(self):
+        older_face = build_job(
+            challenge_id="older",
+            kind="face",
+            input_file_id="b" * 32,
+            spec={"variation_type": "background_in", "intensity": "light"},
+        )
+        older_voice = build_job(
+            challenge_id="older",
+            kind="voice",
+            input_file_id="a" * 32,
+            spec={
+                "variation_type": "neutral",
+                "noise": "none",
+                "target_text": "hello",
+            },
+        )
+        newer_face = build_job(
+            challenge_id="newer",
+            kind="face",
+            input_file_id="c" * 32,
+            spec={"variation_type": "background_out", "intensity": "far"},
+        )
+        self.queue.enqueue(older_face)
+        self.queue.enqueue(older_voice)
+        self.queue.enqueue(newer_face)
+        first = self.queue.claim_next("worker-a")
+        second = self.queue.claim_next("worker-a")
+        third = self.queue.claim_next("worker-a")
+        self.assertEqual(first["challenge_id"], "older")
+        self.assertEqual(first["kind"], "face")
+        self.assertEqual(second["challenge_id"], "older")
+        self.assertEqual(second["kind"], "voice")
+        self.assertEqual(third["challenge_id"], "newer")
+        self.assertEqual(third["kind"], "face")
 
     def test_rejects_a_screen_with_one_cue(self):
         with self.assertRaises(JobError):
@@ -244,6 +328,42 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(restored["status"], "queued")
         self.assertEqual(restored["attempt"], 0)
         self.assertIsNone(self.queue.get_result(job["id"]))
+
+    def test_finish_retries_a_dropped_socket(self):
+        from redis.exceptions import TimeoutError as RedisTimeout
+
+        uploaded = FileClient(self.settings.file_api_url, self.settings.file_api_token).put(
+            b"\x89PNG-seed", "image/png", filename="seed.png"
+        )
+        job = build_job(
+            challenge_id="c1",
+            kind="face",
+            input_file_id=uploaded["file_id"],
+            spec={"variation_type": "background_in", "intensity": "light"},
+        )
+        self.queue.enqueue(job)
+        claimed = self.queue.claim_next("worker-a")
+        calls = {"n": 0}
+        original = self.redis.pipeline
+
+        def flaky():
+            pipe = original()
+            real_execute = pipe.execute
+
+            def execute():
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RedisTimeout("timed out")
+                return real_execute()
+
+            pipe.execute = execute
+            return pipe
+
+        self.redis.pipeline = flaky
+        self.queue.finish(claimed["id"], {"id": claimed["id"], "status": "done", "error": ""})
+        self.assertGreaterEqual(calls["n"], 2)
+        self.assertEqual(self.queue.get_result(claimed["id"])["status"], "done")
+        self.assertEqual(self.redis.lrange(PROCESSING_KEY, 0, -1), [])
 
     def test_worker_rejects_grade_jobs(self):
         with self.assertRaises(JobError):

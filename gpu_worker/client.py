@@ -1,8 +1,8 @@
 """Producer used by the miner process.
 
 Upload the seed and the reference WAV first, then enqueue one job per output.
-The axon should wait with a deadline under the 120s synapse timeout and submit
-whatever has finished. Face jobs are queued ahead of voice, so they land first.
+The worker finishes one challenge before it starts the next. Inside that
+challenge, face jobs land ahead of the screen image, then the voice clips.
 """
 
 from __future__ import annotations

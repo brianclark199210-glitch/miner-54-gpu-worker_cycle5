@@ -128,16 +128,35 @@ def _as_str_list(value: Any, name: str) -> list[str]:
     return out
 
 
+def strongest_intensity(value: str) -> str:
+    """Pick the strongest bin in a single or combined intensity.
+
+    The validator sends ``medium+far`` for a two-part edit. The image model
+    takes one bin. The stronger bin is the one the grader is measuring.
+    """
+    parts = [part.strip() for part in str(value or "").split("+") if part.strip()]
+    known = [part for part in parts if part in INTENSITIES]
+    if not known:
+        return "medium"
+    return max(known, key=INTENSITIES.index)
+
+
+def _normalize_intensity(value: Any) -> str:
+    text = str(value).strip()
+    parts = [part.strip() for part in text.split("+") if part.strip()]
+    if not parts or any(part not in INTENSITIES for part in parts):
+        raise JobError(f"face intensity must be one of {INTENSITIES}")
+    return "+".join(parts)
+
+
 def normalize_spec(kind: str, spec: Mapping[str, Any] | None) -> dict[str, Any]:
     """Return a spec the worker can run, or raise JobError."""
     raw = dict(spec or {})
     if kind == "face":
         variation = str(_need(raw, "variation_type")).strip()
-        intensity = str(_need(raw, "intensity")).strip()
+        intensity = _normalize_intensity(_need(raw, "intensity"))
         if variation not in FACE_TYPES:
             raise JobError(f"unknown face variation {variation!r}")
-        if intensity not in INTENSITIES:
-            raise JobError(f"face intensity must be one of {INTENSITIES}")
         detail = str(raw.get("detail") or FACE_DEFAULT_DETAIL[variation]).strip()
         description = str(raw.get("description") or "").strip()
         return {

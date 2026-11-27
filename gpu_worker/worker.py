@@ -1,4 +1,4 @@
-"""Worker loop. One image or voice file at a time, because the GPU is exclusive.
+"""Worker loop. One challenge at a time, one file at a time, because the GPU is exclusive.
 
 The worker downloads an input from the file API, writes a new image or WAV,
 and uploads that file to the same API. That upload is the handoff back to the
@@ -69,6 +69,9 @@ def handle_job(
             }
         )
         return base
+    release = getattr(image_engine, "release", None)
+    if release is not None:
+        release()
     wav = voice_engine.generate(data, spec)
     uploaded = files.put(wav, "audio/wav", filename=f"{spec['variation_type']}.wav")
     base.update(

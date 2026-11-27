@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from gpu_worker.config import Settings
+from gpu_worker.jobs import strongest_intensity
 
 log = logging.getLogger("gpu_worker.engines")
 
@@ -70,6 +71,26 @@ class StubVoiceEngine(VoiceEngine):
         return tone
 
 
+class _ImageRequest:
+    """Same fields the miner reads: type, intensity, description, detail."""
+
+    def __init__(self, variation_type: str, intensity: str, description: str, detail: str):
+        self.type = variation_type
+        self.intensity = intensity
+        self.description = description
+        self.detail = detail
+
+
+def image_request(spec: dict[str, Any]) -> _ImageRequest:
+    """Build the object miner.generate_variations expects for one edit."""
+    return _ImageRequest(
+        variation_type=str(spec.get("variation_type") or ""),
+        intensity=strongest_intensity(spec.get("intensity") or "medium"),
+        description=str(spec.get("description") or ""),
+        detail=str(spec.get("detail") or ""),
+    )
+
+
 class MiidImageEngine(ImageEngine):
     """One variation per call. The MIID pipeline stays loaded between jobs."""
 
@@ -100,16 +121,27 @@ class MiidImageEngine(ImageEngine):
         self._generate = generate_variations
         log.info("image engine=miid device=%s", settings.flux_device)
 
+    def release(self) -> None:
+        """Drop the FLUX pipeline so a voice-clone process can use the GPU."""
+        import gc
+
+        import torch
+        from MIID.miner import generate_variations as variations
+
+        variations._cached_pipeline = None
+        variations._cached_model_key = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        log.info("released image pipeline from GPU")
+
     def generate(self, image_bytes: bytes, spec: dict[str, Any]) -> bytes:
         from PIL import Image
 
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        request = {
-            "type": spec["variation_type"],
-            "intensity": spec.get("intensity") or "medium",
-            "description": spec.get("description") or "",
-            "detail": spec.get("detail") or "",
-        }
+        # The miner reads request.type with getattr. A dict's type attribute is
+        # the dict method, so the variation string would be dropped.
+        request = image_request(spec)
         results = self._generate(image, [request])
         if not results:
             raise EngineError("MIID returned no image")

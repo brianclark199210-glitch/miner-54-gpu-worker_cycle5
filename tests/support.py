@@ -98,6 +98,11 @@ class FakeRedis:
     def get(self, name):
         return self.kv.get(name)
 
+    def incr(self, name):
+        current = int(self.kv.get(name) or 0) + 1
+        self.kv[name] = str(current)
+        return current
+
 
 class _Pipeline:
     def __init__(self, db: FakeRedis):
