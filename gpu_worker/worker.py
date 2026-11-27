@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from gpu_worker.config import Settings
 from gpu_worker.engines import EngineError, build_engines
@@ -18,7 +19,21 @@ from gpu_worker.queue import JobQueue
 
 log = logging.getLogger("gpu_worker.worker")
 
+
+class WorkerStop(RuntimeError):
+    """The claimed job was returned to the queue. The process should exit."""
+
+
 IMAGE_KINDS = {"face", "screen"}
+
+
+def _redis_target(url: str) -> str:
+    """Host and database only. The password stays out of the log."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    port = parsed.port or 6379
+    db = (parsed.path or "/0").lstrip("/") or "0"
+    return f"{host}:{port}/{db}"
 
 
 def handle_job(
@@ -102,6 +117,10 @@ def run_once(queue: JobQueue, files: FileClient, image_engine: Any, voice_engine
             "error": str(exc),
             "engine": "",
         }
+    except Exception as exc:
+        log.exception("job %s crashed; returning it to the queue", job["id"])
+        queue.release(job)
+        raise WorkerStop(str(exc)) from exc
     queue.finish(job["id"], result)
     log.info(
         "sent %s %s to miner file %s",
@@ -126,18 +145,26 @@ def serve(settings: Settings | None = None) -> None:
     queue = JobQueue(redis_client, cfg)
     files = FileClient(cfg.file_api_url, cfg.file_api_token)
     image_engine, voice_engine = build_engines(cfg)
+    # Importing the MIID stack raises this logger to CRITICAL.
+    logging.getLogger("gpu_worker").setLevel(logging.INFO)
+    log.setLevel(logging.INFO)
     log.info(
-        "worker %s online image=%s voice=%s device=%s",
+        "worker %s online image=%s voice=%s device=%s file_api=%s redis=%s",
         cfg.worker_id,
         image_engine.name,
         voice_engine.name,
         cfg.flux_device,
+        cfg.file_api_url,
+        _redis_target(cfg.redis_url),
     )
     while True:
         try:
             run_once(queue, files, image_engine, voice_engine, cfg)
         except KeyboardInterrupt:
             log.info("worker stopping")
+            return
+        except WorkerStop:
+            log.error("worker stopping so it does not claim more jobs")
             return
         except Exception:
             log.exception("worker loop error")

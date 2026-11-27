@@ -135,6 +135,31 @@ class JobQueue:
         job["worker"] = worker_id
         return job
 
+    def release(self, job: dict[str, Any]) -> None:
+        """Put a claimed job back at the head of its queue.
+
+        Used when the worker crashes after LMOVE and before a result exists.
+        The attempt counter is undone so a startup failure does not burn a try.
+        """
+        job_id = job["id"]
+        attempt = max(0, int(job.get("attempt") or 0) - 1)
+        queue = job.get("queue") or QUEUE_KEYS[job["kind"]]
+        pipe = self.redis.pipeline()
+        pipe.lrem(PROCESSING_KEY, 1, job_id)
+        pipe.hset(
+            job_key(job_id),
+            mapping={
+                "status": "queued",
+                "attempt": str(attempt),
+                "claimed_at": "",
+                "worker": "",
+                "error": "",
+            },
+        )
+        pipe.lpush(queue, job_id)
+        pipe.lpush(WAKE_KEY, "1")
+        pipe.execute()
+
     def finish(self, job_id: str, result: dict[str, Any]) -> None:
         body = json.dumps(result)
         pipe = self.redis.pipeline()

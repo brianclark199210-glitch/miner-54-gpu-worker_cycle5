@@ -24,7 +24,7 @@ from gpu_worker.fileclient import FileClient
 from gpu_worker.fileserver import FileStore, make_handler
 from gpu_worker.jobs import JobError, build_job
 from gpu_worker.queue import JobQueue
-from gpu_worker.worker import run_once
+from gpu_worker.worker import WorkerStop, run_once
 from tests.support import FakeRedis
 
 
@@ -218,6 +218,32 @@ class FlowTest(unittest.TestCase):
         clean = _wav_bytes()
         self.assertEqual(mix_noise(clean, "none"), clean)
         self.assertNotEqual(mix_noise(clean, "high"), clean)
+
+    def test_crash_returns_the_job_to_its_queue(self):
+        class Boom:
+            name = "boom"
+
+            def generate(self, image_bytes, spec):
+                raise RuntimeError("pipeline missing")
+
+        uploaded = FileClient(self.settings.file_api_url, self.settings.file_api_token).put(
+            b"\x89PNG-seed", "image/png", filename="seed.png"
+        )
+        job = build_job(
+            challenge_id="c1",
+            kind="face",
+            input_file_id=uploaded["file_id"],
+            spec={"variation_type": "background_in", "intensity": "light"},
+        )
+        self.queue.enqueue(job)
+        with self.assertRaises(WorkerStop):
+            run_once(self.queue, FileClient(self.settings.file_api_url, self.settings.file_api_token), Boom(), Boom(), self.settings)
+        self.assertEqual(self.redis.lrange(PROCESSING_KEY, 0, -1), [])
+        self.assertEqual(self.redis.lrange(QUEUE_KEYS["face"], 0, -1), [job["id"]])
+        restored = self.queue.load(job["id"])
+        self.assertEqual(restored["status"], "queued")
+        self.assertEqual(restored["attempt"], 0)
+        self.assertIsNone(self.queue.get_result(job["id"]))
 
     def test_worker_rejects_grade_jobs(self):
         with self.assertRaises(JobError):
