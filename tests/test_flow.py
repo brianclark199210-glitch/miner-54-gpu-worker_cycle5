@@ -375,6 +375,147 @@ class FlowTest(unittest.TestCase):
             )
 
 
+class IdentityRestoreTests(unittest.TestCase):
+    def test_swap_puts_the_seed_face_on_the_edit(self):
+        import numpy as np
+        from PIL import Image
+
+        from gpu_worker.identity import restore_identity
+
+        class Face:
+            def __init__(self, embedding):
+                self.bbox = (0, 0, 8, 8)
+                self.normed_embedding = np.asarray(embedding, dtype="float32")
+
+        class App:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, _bgr):
+                self.calls += 1
+                # seed, edited, then the swapped frame
+                if self.calls == 1:
+                    return [Face([1.0, 0.0])]
+                if self.calls == 2:
+                    return [Face([0.0, 1.0])]
+                return [Face([1.0, 0.0])]
+
+        class Swapper:
+            def __init__(self):
+                self.called = False
+
+            def get(self, img, target, source, paste_back=True):
+                self.called = True
+                self.target = target
+                self.source = source
+                return img
+
+        seed = Image.new("RGB", (8, 8), (10, 20, 30))
+        edited = Image.new("RGB", (8, 8), (200, 10, 10))
+        swapper = Swapper()
+        out = restore_identity(seed, edited, app=App(), swapper=swapper)
+        self.assertTrue(swapper.called)
+        self.assertEqual(out.size, edited.size)
+        self.assertEqual(swapper.source.normed_embedding[0], 1.0)
+        self.assertEqual(swapper.target.normed_embedding[1], 1.0)
+
+    def test_missing_face_keeps_the_edit(self):
+        from PIL import Image
+
+        from gpu_worker.identity import restore_identity
+
+        class App:
+            def get(self, _bgr):
+                return []
+
+        class Swapper:
+            def get(self, img, target, source, paste_back=True):
+                raise AssertionError("swap should not run")
+
+        edited = Image.new("RGB", (8, 8), (1, 2, 3))
+        out = restore_identity(edited, edited, app=App(), swapper=Swapper())
+        self.assertEqual(list(out.getdata()), list(edited.getdata()))
+
+
+class SpeedTests(unittest.TestCase):
+    def test_cpu_finish_overlaps_the_next_gpu_job(self):
+        import time
+
+        from gpu_worker.worker import Overlap
+
+        order = []
+
+        def render(job):
+            if job == 2:
+                time.sleep(0.05)
+            order.append(("render", job))
+            return job
+
+        def finish(job, _rendered):
+            if job == 1:
+                time.sleep(0.2)
+            order.append(("finish", job))
+
+        overlap = Overlap()
+        try:
+            for job in (1, 2):
+                rendered = render(job)
+                overlap.handoff(finish, job, rendered)
+        finally:
+            overlap.close()
+        self.assertLess(order.index(("render", 2)), order.index(("finish", 1)))
+
+    def test_voice_model_loads_once_for_two_clips(self):
+        import tempfile
+
+        from gpu_worker.config import Settings
+        from gpu_worker.engines import CommandVoiceEngine
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            script = root / "voice_clone.py"
+            script.write_text(
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "marker = Path(__file__).with_name('loads.txt')\n"
+                "count = int(marker.read_text()) + 1 if marker.exists() else 1\n"
+                "marker.write_text(str(count))\n"
+                "sys.stdout.write('GW ready\\n')\n"
+                "sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    line = line.strip()\n"
+                "    if line == 'stop':\n"
+                "        break\n"
+                "    req = json.loads(line)\n"
+                "    Path(req['out']).write_bytes(b'RIFFstub')\n"
+                "    sys.stdout.write('GW ok\\n')\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            settings = replace(
+                Settings.from_env(),
+                voice_command=(
+                    f"{sys.executable} {script} --ref {{ref}} --out {{out}} "
+                    "--text-file {text_file} --variation {variation_type} --language {language}"
+                ),
+                voice_apply_noise=False,
+                voice_timeout_seconds=10,
+            )
+            engine = CommandVoiceEngine(settings)
+            try:
+                spec = {
+                    "variation_type": "neutral",
+                    "noise": "none",
+                    "target_text": "hello",
+                    "language": "en",
+                }
+                self.assertTrue(engine.generate(b"wav", spec).startswith(b"RIFF"))
+                self.assertTrue(engine.generate(b"wav", spec).startswith(b"RIFF"))
+                self.assertEqual((root / "loads.txt").read_text(), "1")
+            finally:
+                engine.release()
+
+
 if __name__ == "__main__":
     os.environ.setdefault("FILE_API_TOKEN", "test-token")
     unittest.main()

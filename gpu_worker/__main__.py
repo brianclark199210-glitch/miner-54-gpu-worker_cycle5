@@ -70,13 +70,23 @@ def _cmd_wait(cfg: Settings, args: argparse.Namespace) -> int:
 
 
 def _cmd_check(cfg: Settings) -> int:
+    from urllib.error import URLError
     from urllib.request import urlopen
 
     from gpu_worker.queue import connect
 
-    with urlopen(cfg.file_api_url + "/health", timeout=5) as response:
-        health = response.read().decode()
-    connect(cfg.redis_url).ping()
+    health_url = cfg.file_api_url + "/health"
+    try:
+        with urlopen(health_url, timeout=5) as response:
+            health = response.read().decode()
+    except URLError as exc:
+        print(f"file API {health_url} failed: {exc.reason}", file=sys.stderr)
+        return 1
+    try:
+        connect(cfg.redis_url).ping()
+    except Exception as exc:
+        print(f"redis ping failed: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps({"file_api": json.loads(health), "redis": "pong"}))
     return 0
 

@@ -70,5 +70,10 @@ if [[ ! -x "$PYTHON" ]]; then
   exit 1
 fi
 
-"$PYTHON" -m gpu_worker check
+# The miner serves files on 8088. Stay up and retry if that process is down
+# so PM2 does not mark the worker errored during a short outage.
+until "$PYTHON" -m gpu_worker check; do
+  echo "file API on port 8088 or Redis is not ready; retrying in 5s" >&2
+  sleep 5
+done
 exec "$PYTHON" -m gpu_worker worker

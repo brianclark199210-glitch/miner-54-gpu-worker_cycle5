@@ -16,6 +16,7 @@ import shlex
 import struct
 import subprocess
 import sys
+import time
 import wave
 from pathlib import Path
 from typing import Any
@@ -81,13 +82,24 @@ class _ImageRequest:
         self.detail = detail
 
 
+_IDENTITY_LOCK = (
+    "Keep this exact person: same eyes, nose, mouth, jaw, and skin. "
+    "Do not replace the person, add glasses, or cover the face."
+)
+
+
 def image_request(spec: dict[str, Any]) -> _ImageRequest:
     """Build the object miner.generate_variations expects for one edit."""
+    detail = str(spec.get("detail") or "").strip()
+    if detail:
+        detail = f"{detail} {_IDENTITY_LOCK}"
+    else:
+        detail = _IDENTITY_LOCK
     return _ImageRequest(
         variation_type=str(spec.get("variation_type") or ""),
         intensity=strongest_intensity(spec.get("intensity") or "medium"),
         description=str(spec.get("description") or ""),
-        detail=str(spec.get("detail") or ""),
+        detail=detail,
     )
 
 
@@ -135,19 +147,29 @@ class MiidImageEngine(ImageEngine):
             torch.cuda.empty_cache()
         log.info("released image pipeline from GPU")
 
-    def generate(self, image_bytes: bytes, spec: dict[str, Any]) -> bytes:
+    def render(self, image_bytes: bytes, spec: dict[str, Any]):
+        """Run FLUX only. Identity restore is CPU work and overlaps the next image."""
         from PIL import Image
 
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        # The miner reads request.type with getattr. A dict's type attribute is
-        # the dict method, so the variation string would be dropped.
         request = image_request(spec)
         results = self._generate(image, [request])
         if not results:
             raise EngineError("MIID returned no image")
+        return image, results[0]["image"], request.type != "screen_replay"
+
+    def encode(self, seed, edited, restore: bool) -> bytes:
+        if restore:
+            from gpu_worker.identity import restore_identity
+
+            edited = restore_identity(seed, edited)
         out = io.BytesIO()
-        results[0]["image"].save(out, format="PNG")
+        edited.save(out, format="PNG")
         return out.getvalue()
+
+    def generate(self, image_bytes: bytes, spec: dict[str, Any]) -> bytes:
+        seed, edited, restore = self.render(image_bytes, spec)
+        return self.encode(seed, edited, restore)
 
 
 class MissingVoiceEngine(VoiceEngine):
@@ -166,6 +188,7 @@ class CommandVoiceEngine(VoiceEngine):
 
     Placeholders: {ref} {out} {text_file} {variation_type} {noise} {language}.
     The spoken text is written to {text_file}. It is not placed on the command line.
+    voice_clone.py stays running across the clips in one round so XTTS loads once.
     """
 
     name = "command"
@@ -176,6 +199,113 @@ class CommandVoiceEngine(VoiceEngine):
         self.template = settings.voice_command
         self.timeout = settings.voice_timeout_seconds
         self.apply_noise = settings.voice_apply_noise
+        self._proc: subprocess.Popen | None = None
+
+    def _serve_argv(self) -> list[str] | None:
+        argv = shlex.split(self.template)
+        for arg in argv[1:]:
+            if arg.endswith("voice_clone.py"):
+                return [argv[0], arg, "--serve"]
+        return None
+
+    def warmup(self) -> None:
+        """Load XTTS before the first clip. No-op for a one-shot command."""
+        if self._serve_argv() is None:
+            return
+        self._ensure()
+
+    def release(self) -> None:
+        """Stop the voice process so the image model can use the GPU."""
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write("stop\n")
+                proc.stdin.flush()
+            if proc.poll() is None:
+                proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+        finally:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    stream.close()
+        log.info("released voice model")
+
+    def _ensure(self) -> subprocess.Popen:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        argv = self._serve_argv()
+        if argv is None:
+            raise EngineError("voice serve command is missing")
+        log.info("loading voice model once: %s", " ".join(argv))
+        self._proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        line = self._read_gw()
+        if line != "ready":
+            self.release()
+            raise EngineError(f"voice model did not start: {line}")
+        log.info("voice model ready")
+        return self._proc
+
+    def _read_gw(self) -> str:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            raise EngineError("voice process is not running")
+        import select
+
+        deadline = time.monotonic() + self.timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.release()
+                raise EngineError(f"voice command timed out after {self.timeout}s")
+            readable, _, _ = select.select([proc.stdout], [], [], remaining)
+            if not readable:
+                self.release()
+                raise EngineError(f"voice command timed out after {self.timeout}s")
+            line = proc.stdout.readline()
+            if not line:
+                self.release()
+                raise EngineError("voice process closed")
+            if line.startswith("GW "):
+                return line[3:].strip()
+
+    def _clone_with_server(self, ref: Path, out: Path, text: Path, spec: dict[str, Any]) -> None:
+        import json
+
+        payload = {
+            "ref": str(ref),
+            "out": str(out),
+            "text_file": str(text),
+            "variation": spec["variation_type"],
+            "language": spec["language"],
+        }
+        last_error: Exception | None = None
+        for _attempt in (1, 2):
+            try:
+                proc = self._ensure()
+                assert proc.stdin is not None
+                proc.stdin.write(json.dumps(payload) + "\n")
+                proc.stdin.flush()
+                line = self._read_gw()
+            except (BrokenPipeError, EngineError) as exc:
+                last_error = exc
+                self.release()
+                continue
+            if line != "ok":
+                raise EngineError(line.removeprefix("err ").strip() or "voice clone failed")
+            return
+        raise EngineError(str(last_error or "voice process closed"))
 
     def generate(self, wav_bytes: bytes, spec: dict[str, Any]) -> bytes:
         import tempfile
@@ -187,34 +317,40 @@ class CommandVoiceEngine(VoiceEngine):
             text = root / "text.txt"
             ref.write_bytes(wav_bytes)
             text.write_text(spec["target_text"], encoding="utf-8")
-            rendered = self.template.format(
-                ref=str(ref),
-                out=str(out),
-                text_file=str(text),
-                variation_type=spec["variation_type"],
-                noise=spec["noise"],
-                language=spec["language"],
-            )
-            argv = shlex.split(rendered)
-            log.info("voice command: %s", " ".join(argv))
-            try:
-                completed = subprocess.run(
-                    argv,
-                    check=False,
-                    timeout=self.timeout,
-                    capture_output=True,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise EngineError(f"voice command timed out after {self.timeout}s") from exc
-            if completed.returncode != 0:
-                err = completed.stderr.decode("utf-8", "replace")[-500:]
-                raise EngineError(f"voice command exited {completed.returncode}: {err}")
+            if self._serve_argv() is not None:
+                self._clone_with_server(ref, out, text, spec)
+            else:
+                self._clone_once(ref, out, text, spec)
             if not out.is_file():
                 raise EngineError("voice command did not write {out}")
             audio = out.read_bytes()
         if self.apply_noise:
             audio = mix_noise(audio, spec["noise"])
         return audio
+
+    def _clone_once(self, ref: Path, out: Path, text: Path, spec: dict[str, Any]) -> None:
+        rendered = self.template.format(
+            ref=str(ref),
+            out=str(out),
+            text_file=str(text),
+            variation_type=spec["variation_type"],
+            noise=spec["noise"],
+            language=spec["language"],
+        )
+        argv = shlex.split(rendered)
+        log.info("voice command: %s", " ".join(argv))
+        try:
+            completed = subprocess.run(
+                argv,
+                check=False,
+                timeout=self.timeout,
+                capture_output=True,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise EngineError(f"voice command timed out after {self.timeout}s") from exc
+        if completed.returncode != 0:
+            err = completed.stderr.decode("utf-8", "replace")[-500:]
+            raise EngineError(f"voice command exited {completed.returncode}: {err}")
 
 
 def build_engines(settings: Settings) -> tuple[ImageEngine, VoiceEngine]:

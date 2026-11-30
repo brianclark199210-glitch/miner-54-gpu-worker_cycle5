@@ -44,39 +44,95 @@ SPEED = {
 }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--ref", required=True)
-    parser.add_argument("--out", required=True)
-    parser.add_argument("--text-file", required=True)
-    parser.add_argument("--variation", default="neutral")
-    parser.add_argument("--language", default="en")
-    args = parser.parse_args()
-
-    text = Path(args.text_file).read_text(encoding="utf-8").strip()
-    if not text:
-        raise SystemExit("text file is empty")
-    language = (args.language or "en").strip().lower()
+def _speak(tts, text: str, ref: str, out: str, variation: str, language: str) -> None:
     if language == "zh":
         language = "zh-cn"
-    speed = SPEED.get(args.variation, 1.0)
+    speed = SPEED.get(variation, 1.0)
+    tts.tts_to_file(
+        text=text,
+        speaker_wav=ref,
+        language=language,
+        file_path=out,
+        speed=speed,
+    )
+    if not Path(out).is_file():
+        raise RuntimeError("XTTS did not write the output wav")
 
+
+def _load_tts():
     import torch
     from TTS.api import TTS
 
     _install_xtts_cache_fix()
-
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    tts = TTS(MODEL).to(device)
-    tts.tts_to_file(
-        text=text,
-        speaker_wav=args.ref,
-        language=language,
-        file_path=args.out,
-        speed=speed,
+    return TTS(MODEL).to(device)
+
+
+def serve() -> int:
+    """Load XTTS once and clone each request from stdin.
+
+    One process per clip was reloading the model five times in a round.
+    Protocol lines on stdout start with ``GW ``. Other output is ignored.
+    """
+    import json
+    import sys
+
+    tts = _load_tts()
+    sys.stdout.write("GW ready\n")
+    sys.stdout.flush()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        if line == "stop":
+            return 0
+        try:
+            req = json.loads(line)
+            text = Path(req["text_file"]).read_text(encoding="utf-8").strip()
+            if not text:
+                raise RuntimeError("text file is empty")
+            _speak(
+                tts,
+                text,
+                req["ref"],
+                req["out"],
+                str(req.get("variation") or "neutral"),
+                (req.get("language") or "en").strip().lower(),
+            )
+        except Exception as exc:
+            sys.stdout.write(f"GW err {exc}\n")
+            sys.stdout.flush()
+            continue
+        sys.stdout.write("GW ok\n")
+        sys.stdout.flush()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--serve", action="store_true")
+    parser.add_argument("--ref")
+    parser.add_argument("--out")
+    parser.add_argument("--text-file")
+    parser.add_argument("--variation", default="neutral")
+    parser.add_argument("--language", default="en")
+    args = parser.parse_args()
+    if args.serve:
+        return serve()
+    if not args.ref or not args.out or not args.text_file:
+        raise SystemExit("--ref, --out, and --text-file are required")
+
+    text = Path(args.text_file).read_text(encoding="utf-8").strip()
+    if not text:
+        raise SystemExit("text file is empty")
+    _speak(
+        _load_tts(),
+        text,
+        args.ref,
+        args.out,
+        args.variation,
+        (args.language or "en").strip().lower(),
     )
-    if not Path(args.out).is_file():
-        raise SystemExit("XTTS did not write the output wav")
     return 0
 
 
