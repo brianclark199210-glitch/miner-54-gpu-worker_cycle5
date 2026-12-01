@@ -138,6 +138,19 @@ class MiidImageEngine(ImageEngine):
         self._generate = generate_variations
         log.info("image engine=miid device=%s", settings.flux_device)
 
+    def preload(self) -> bool:
+        """Load FLUX while the queue is empty so the next face does not pay for it."""
+        from MIID.miner import generate_variations as variations
+
+        if variations._cached_pipeline is not None:
+            return False
+        try:
+            variations._get_pipeline(variations._select_model())
+        except Exception as exc:
+            log.warning("image pipeline preload failed: %s", exc)
+            return False
+        return True
+
     def release(self) -> None:
         """Drop the FLUX pipeline so a voice-clone process can use the GPU."""
         import gc
@@ -159,17 +172,29 @@ class MiidImageEngine(ImageEngine):
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         request = image_request(spec)
         log.info("edit %s %s", request.type, request.intensity)
+        edited = self._one(image, request)
+        if request.type in {"background_in", "background_out"}:
+            from gpu_worker.identity import portrait_was_copied
+
+            if portrait_was_copied(image, edited):
+                log.warning("background kept the original portrait; generating once more")
+                edited = self._one(image, request)
+                if portrait_was_copied(image, edited):
+                    raise EngineError(
+                        "background result is still the original portrait; not uploading"
+                    )
+        return image, edited, request.type
+
+    def _one(self, image, request):
         results = self._generate(image, [request])
         if not results:
             raise EngineError("MIID returned no image")
-        return image, results[0]["image"], request.type
+        return results[0]["image"]
 
     def encode(self, seed, edited, variation: str) -> bytes:
-        if variation in {"background_in", "background_out"}:
-            from gpu_worker.identity import lock_head
-
-            edited = lock_head(seed, edited)
-        elif variation and variation != "screen_replay":
+        # A background is a new photograph. Swapping the seed face back on
+        # is the pasted portrait that scores -5.
+        if variation not in {"", "screen_replay", "background_in", "background_out"}:
             from gpu_worker.identity import restore_identity
 
             edited = restore_identity(seed, edited)

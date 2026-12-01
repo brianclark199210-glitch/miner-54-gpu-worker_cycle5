@@ -301,6 +301,14 @@ def serve(settings: Settings | None = None) -> None:
                 job = claim()
                 if job is None:
                     overlap.wait()
+                    # Voice still holds the GPU after the last clip. Drop it and
+                    # load the image model now, outside the validator's clock.
+                    release_voice = getattr(voice_engine, "release", None)
+                    if release_voice is not None:
+                        release_voice()
+                    preload = getattr(image_engine, "preload", None)
+                    if preload is not None and preload():
+                        log.info("image pipeline ready for the next face")
                     queue.wait_for_work(timeout=2)
                     continue
                 log.info(

@@ -216,11 +216,12 @@ class FlowTest(unittest.TestCase):
         from gpu_worker.jobs import face_prompt
 
         prompt = face_prompt("background_out", "far", description="also add side lighting").lower()
-        self.assertIn("outdoors", prompt)
-        self.assertIn("do not turn the head", prompt)
-        self.assertIn("do not change the facial expression", prompt)
-        self.assertIn("do not change the lighting", prompt)
+        self.assertIn("outdoor", prompt)
+        self.assertIn("new photo", prompt)
+        self.assertIn("daylight lights the face", prompt)
+        self.assertIn("same head angle", prompt)
         self.assertNotIn("side lighting", prompt)
+        self.assertIn("not a cutout", prompt)
 
     def test_rejects_a_screen_with_one_cue(self):
         with self.assertRaises(JobError):
@@ -479,16 +480,18 @@ class IdentityRestoreTests(unittest.TestCase):
         self.assertFalse(swapper.called)
         self.assertEqual(list(out.getdata()), list(edited.getdata()))
 
-    def test_background_keeps_the_original_head(self):
+    def test_a_copied_portrait_is_rejected(self):
         from PIL import Image
 
-        from gpu_worker.identity import lock_head
+        from gpu_worker.identity import portrait_was_copied
 
-        seed = Image.new("RGB", (80, 80), (255, 0, 0))
-        edited = Image.new("RGB", (80, 80), (0, 0, 255))
-        out = lock_head(seed, edited, bbox=(30, 25, 50, 55))
-        self.assertEqual(out.getpixel((40, 38)), (255, 0, 0))
-        self.assertEqual(out.getpixel((0, 0)), (0, 0, 255))
+        seed = Image.new("RGB", (40, 40), (240, 240, 240))
+        seed.putpixel((20, 16), (20, 30, 40))
+        pasted = seed.copy()
+        pasted.putpixel((0, 0), (0, 80, 0))
+        regenerated = Image.new("RGB", (40, 40), (30, 90, 40))
+        self.assertTrue(portrait_was_copied(seed, pasted))
+        self.assertFalse(portrait_was_copied(seed, regenerated))
 
 
 class SpeedTests(unittest.TestCase):

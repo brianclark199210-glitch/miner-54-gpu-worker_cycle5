@@ -71,6 +71,16 @@ def _largest(faces: list[Any]):
     return max(faces, key=area)
 
 
+def _for_score(image: Image.Image, max_side: int = 640) -> Image.Image:
+    """Face scoring does not need the full frame. The swap still uses it."""
+    width, height = image.size
+    longest = max(width, height)
+    if longest <= max_side:
+        return image
+    scale = max_side / longest
+    return image.resize((max(1, int(width * scale)), max(1, int(height * scale))), Image.Resampling.BILINEAR)
+
+
 def _cosine(seed_face: Any, edited_face: Any) -> float | None:
     import numpy as np
 
@@ -81,51 +91,25 @@ def _cosine(seed_face: Any, edited_face: Any) -> float | None:
     return float(np.dot(left, right))
 
 
-def lock_head(seed: Image.Image, edited: Image.Image, bbox: tuple[float, float, float, float] | None = None) -> Image.Image:
-    """Paste the original head back onto a new background.
+def portrait_was_copied(seed: Image.Image, edited: Image.Image, limit: float = 8.0) -> bool:
+    """True when the face and shirt are still the original pixels.
 
-    A background edit that also turns the head or changes the light scores
-    "Only that variation 0". The head pixels stay the seed's, so pose,
-    expression, and face lighting cannot drift. The new background remains
-    outside the head.
+    A head pasted onto a new scene keeps that center almost unchanged and
+    scores -5. A regenerated portrait of the same person moves those pixels.
     """
-    from PIL import ImageDraw, ImageFilter
+    import numpy as np
 
     seed = seed.convert("RGB")
     edited = edited.convert("RGB")
     if edited.size != seed.size:
         edited = edited.resize(seed.size, Image.Resampling.LANCZOS)
-    if bbox is None:
-        try:
-            app, _swapper = _models()
-        except Exception as exc:
-            log.warning("head lock unavailable: %s", exc)
-            return edited
-        faces = app.get(_bgr(seed))
-        if not faces:
-            log.info("head lock skipped: face not found")
-            return edited
-        bbox = tuple(float(v) for v in _largest(faces).bbox)
-    x1, y1, x2, y2 = bbox
-    width = max(1.0, x2 - x1)
-    height = max(1.0, y2 - y1)
-    center_x = (x1 + x2) / 2.0
-    center_y = (y1 + y2) / 2.0 - height * 0.12
-    radius_x = width * 0.85
-    radius_y = height * 1.15
-    mask = Image.new("L", seed.size, 0)
-    ImageDraw.Draw(mask).ellipse(
-        (
-            center_x - radius_x,
-            center_y - radius_y,
-            center_x + radius_x,
-            center_y + radius_y,
-        ),
-        fill=255,
-    )
-    mask = mask.filter(ImageFilter.GaussianBlur(radius=max(4, int(width * 0.06))))
-    log.info("head locked for background edit")
-    return Image.composite(seed, edited, mask)
+    width, height = seed.size
+    box = (width // 4, height // 5, width * 3 // 4, height * 4 // 5)
+    left = np.asarray(seed.crop(box), dtype="float32")
+    right = np.asarray(edited.crop(box), dtype="float32")
+    distance = float(np.abs(left - right).mean())
+    log.info("background portrait pixel distance=%.1f", distance)
+    return distance < limit
 
 
 def restore_identity(
@@ -147,19 +131,26 @@ def restore_identity(
     except Exception as exc:
         log.warning("identity restore unavailable: %s", exc)
         return edited
-    seed_bgr = _bgr(seed)
-    edited_bgr = _bgr(edited)
-    seed_faces = app.get(seed_bgr)
-    edited_faces = app.get(edited_bgr)
+    score_seed = _for_score(seed)
+    score_edited = _for_score(edited)
+    seed_faces = app.get(_bgr(score_seed))
+    edited_faces = app.get(_bgr(score_edited))
     if not seed_faces or not edited_faces:
         log.info("identity restore skipped: face not found")
         return edited
-    source = _largest(seed_faces)
-    target = _largest(edited_faces)
-    before = _cosine(source, target)
+    before = _cosine(_largest(seed_faces), _largest(edited_faces))
     if before is not None and before >= 0.6:
         log.info("identity cosine before=%s kept=1", before)
         return edited
+    if score_seed.size != seed.size or score_edited.size != edited.size:
+        seed_faces = app.get(_bgr(seed))
+        edited_faces = app.get(_bgr(edited))
+        if not seed_faces or not edited_faces:
+            log.info("identity restore skipped: face not found")
+            return edited
+    source = _largest(seed_faces)
+    target = _largest(edited_faces)
+    edited_bgr = _bgr(edited)
     swapped = swapper.get(edited_bgr, target, source, paste_back=True)
     log.info("identity cosine before=%s restored=1", before)
     return Image.fromarray(swapped[:, :, ::-1])

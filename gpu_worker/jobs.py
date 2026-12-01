@@ -133,30 +133,51 @@ def _as_str_list(value: Any, name: str) -> list[str]:
 _EDIT_LINE = {
     "background_out": {
         "light": (
-            "Change only the background a little: a simple outdoor backdrop behind the same framing. "
-            "Sky or open air must be visible so it reads as outdoors, not a room."
+            "Take a new outdoor photograph of this same person. "
+            "Replace the whole backdrop, including any white studio background, with open sky and daylight. "
+            "The old backdrop is gone from every edge, not only the corners. "
+            "Daylight lights the face so the face matches the outdoors. "
+            "Keep the same head angle and the same expression. "
+            "This is a new photo, not a cutout and not the original portrait pasted on a scene."
         ),
         "medium": (
-            "Change only the background: a clearly different outdoor place with sky visible. "
-            "It must read as outdoors, not a room."
+            "Take a new outdoor photograph of this same person in a different outdoor place. "
+            "Sky surrounds the person. There is no room, no wall, and no white studio backdrop anywhere. "
+            "Sunlight lights the face and matches the outdoor scene. "
+            "Keep the same head angle and the same expression. "
+            "This is a new photo, not a cutout."
         ),
         "far": (
-            "Change only the background a lot: a completely different outdoor place, wide sky and distant scenery. "
-            "It must be unmistakably outdoors, not a room and not a small backdrop swap."
+            "Take a new outdoor photograph of this same person in a completely different landscape. "
+            "Wide sky, sun, and distant outdoor scenery fill the frame behind them. "
+            "No indoor wall and no white backdrop remain. "
+            "Strong daylight lights the face and matches the landscape. "
+            "Keep the same head angle and the same expression. "
+            "This is a new photo, not a cutout."
         ),
     },
     "background_in": {
         "light": (
-            "Change only the background a little: a plain indoor wall close to the original framing. "
-            "It must read as indoors, with no sky."
+            "Take a new indoor photograph of this same person. "
+            "Replace the whole backdrop, including any white studio background, with a real room. "
+            "Walls are visible and there is no sky. "
+            "Indoor light falls on the face and matches the room. "
+            "Keep the same head angle and the same expression. "
+            "This is a new photo, not a cutout and not the original portrait pasted on a scene."
         ),
         "medium": (
-            "Change only the background: a different indoor room, walls and ceiling visible. "
-            "It must read as indoors, with no sky."
+            "Take a new indoor photograph of this same person in a different room. "
+            "Walls and a ceiling replace the entire old backdrop. There is no sky and no white studio background. "
+            "The room's light falls on the face. "
+            "Keep the same head angle and the same expression. "
+            "This is a new photo, not a cutout."
         ),
         "far": (
-            "Change only the background a lot: a completely different indoor room. "
-            "It must be unmistakably indoors, with no sky and no outdoor scenery."
+            "Take a new indoor photograph of this same person in a completely different room. "
+            "The whole frame behind them is that room, with no sky and no white backdrop left. "
+            "The room's light is obvious on the face. "
+            "Keep the same head angle and the same expression. "
+            "This is a new photo, not a cutout."
         ),
     },
     "lighting_edit": {
@@ -200,10 +221,9 @@ def face_prompt(variation_type: str, intensity: str, description: str = "", deta
     lines = [_EDIT_LINE[part][level] for part, level in pairs if part in _EDIT_LINE]
     changed = {part for part, _level in pairs}
     if changed <= {"background_in", "background_out"}:
-        hold = (
-            "Keep the person in the exact same place and at the same size. "
-            "Do not turn the head. Do not change the facial expression. Do not change the lighting."
-        )
+        # A pasted head on a new scene scores -5. The prompt asks for a new
+        # photograph, and the lines above already name the place and the light.
+        return " ".join(lines)
     else:
         held = []
         if "pose_edit" not in changed:
