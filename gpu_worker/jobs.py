@@ -128,6 +128,106 @@ def _as_str_list(value: Any, name: str) -> list[str]:
     return out
 
 
+# What the picture must show so the grader's bin matches the request.
+# light stays close to the seed. far is obvious at a glance. medium is between them.
+_EDIT_LINE = {
+    "background_out": {
+        "light": (
+            "Change only the background a little: a simple outdoor backdrop behind the same framing. "
+            "Sky or open air must be visible so it reads as outdoors, not a room."
+        ),
+        "medium": (
+            "Change only the background: a clearly different outdoor place with sky visible. "
+            "It must read as outdoors, not a room."
+        ),
+        "far": (
+            "Change only the background a lot: a completely different outdoor place, wide sky and distant scenery. "
+            "It must be unmistakably outdoors, not a room and not a small backdrop swap."
+        ),
+    },
+    "background_in": {
+        "light": (
+            "Change only the background a little: a plain indoor wall close to the original framing. "
+            "It must read as indoors, with no sky."
+        ),
+        "medium": (
+            "Change only the background: a different indoor room, walls and ceiling visible. "
+            "It must read as indoors, with no sky."
+        ),
+        "far": (
+            "Change only the background a lot: a completely different indoor room. "
+            "It must be unmistakably indoors, with no sky and no outdoor scenery."
+        ),
+    },
+    "lighting_edit": {
+        "light": "Change the lighting only slightly: a small warm or cool shift, same direction and almost the same brightness.",
+        "medium": "Change the lighting clearly: the light comes from a different side, so one side of the scene is brighter.",
+        "far": "Change the lighting dramatically: a strong key light from one side and a deep shadow on the other, obvious at a glance.",
+    },
+    "pose_edit": {
+        "light": "Turn the head only slightly, about 10 degrees, so the pose is a little different but still almost facing the camera.",
+        "medium": "Turn the head to a three-quarter view, clearly not frontal and not a profile.",
+        "far": "Turn the head to a near-profile, so one cheek and the ear dominate. This must not look like a small turn.",
+    },
+    "expression_edit": {
+        "light": "Change the expression only slightly, a small difference in the mouth, still close to the original expression.",
+        "medium": "Change the expression clearly, an obvious different emotion from the original.",
+        "far": "Change the expression strongly: a wide open-mouth smile or a deep frown that cannot be read as the original expression.",
+    },
+}
+
+
+def intensity_pairs(variation_type: str, intensity: str) -> list[tuple[str, str]]:
+    """Pair each edit with its own bin. ``light+far`` is not one far edit."""
+    parts = [part for part in str(variation_type or "").split("+") if part]
+    levels = [part for part in str(intensity or "").split("+") if part]
+    if len(levels) == 1:
+        levels = levels * len(parts)
+    pairs = []
+    for index, part in enumerate(parts):
+        level = levels[index] if index < len(levels) else levels[-1]
+        if level not in INTENSITIES:
+            level = "medium"
+        pairs.append((part, level))
+    return pairs
+
+
+def face_prompt(variation_type: str, intensity: str, description: str = "", detail: str = "") -> str:
+    """One exact edit at the requested strength. Extra changes fail the grader."""
+    pairs = intensity_pairs(variation_type, intensity)
+    if not pairs:
+        return "Same person. Do not change the photo."
+    lines = [_EDIT_LINE[part][level] for part, level in pairs if part in _EDIT_LINE]
+    changed = {part for part, _level in pairs}
+    if changed <= {"background_in", "background_out"}:
+        hold = "Keep the exact same head pose, the exact same facial expression, and the exact same light on the face."
+    else:
+        held = []
+        if "pose_edit" not in changed:
+            held.append("the same head pose")
+        if "expression_edit" not in changed:
+            held.append("the same facial expression")
+        if "lighting_edit" not in changed:
+            held.append("the same lighting")
+        if "background_in" not in changed and "background_out" not in changed:
+            held.append("the same background")
+        hold = "Keep " + ", ".join(held) + "." if held else ""
+    named = " and ".join(part.replace("_edit", "").replace("_", " ") for part, _level in pairs)
+    prompt = (
+        f"Make only this edit: {named}. "
+        + " ".join(lines)
+        + " "
+        + hold
+        + " Same person: same eyes, nose, mouth, jaw, skin, and hair. "
+        "Do not add glasses, a hat, a mask, or a head covering. "
+        "Do not change anything that was not named."
+    )
+    hint = " ".join(part for part in (description.strip(), detail.strip()) if part)
+    if hint:
+        prompt += " Use this only as the direction of the named edit: " + hint
+    return " ".join(prompt.split())
+
+
 def strongest_intensity(value: str) -> str:
     """Pick the strongest bin in a single or combined intensity.
 

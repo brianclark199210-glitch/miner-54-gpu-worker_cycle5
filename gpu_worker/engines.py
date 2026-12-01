@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from gpu_worker.config import Settings
-from gpu_worker.jobs import strongest_intensity
+from gpu_worker.jobs import face_prompt, strongest_intensity
 
 log = logging.getLogger("gpu_worker.engines")
 
@@ -82,24 +82,29 @@ class _ImageRequest:
         self.detail = detail
 
 
-_IDENTITY_LOCK = (
-    "Keep this exact person: same eyes, nose, mouth, jaw, and skin. "
-    "Do not replace the person, add glasses, or cover the face."
-)
-
-
 def image_request(spec: dict[str, Any]) -> _ImageRequest:
     """Build the object miner.generate_variations expects for one edit."""
-    detail = str(spec.get("detail") or "").strip()
-    if detail:
-        detail = f"{detail} {_IDENTITY_LOCK}"
-    else:
-        detail = _IDENTITY_LOCK
+    variation = str(spec.get("variation_type") or "")
+    intensity = str(spec.get("intensity") or "medium")
+    if variation == "screen_replay":
+        return _ImageRequest(
+            variation_type=variation,
+            intensity="medium",
+            description=str(spec.get("description") or ""),
+            detail=str(spec.get("detail") or ""),
+        )
+    # Klein ignores guidance. The prompt text is what sets the edit and its strength.
+    # One bin still goes on the request so the miner does not drop the type.
     return _ImageRequest(
-        variation_type=str(spec.get("variation_type") or ""),
-        intensity=strongest_intensity(spec.get("intensity") or "medium"),
-        description=str(spec.get("description") or ""),
-        detail=detail,
+        variation_type=variation,
+        intensity=strongest_intensity(intensity),
+        description=face_prompt(
+            variation,
+            intensity,
+            description=str(spec.get("description") or ""),
+            detail=str(spec.get("detail") or ""),
+        ),
+        detail="",
     )
 
 
@@ -153,6 +158,7 @@ class MiidImageEngine(ImageEngine):
 
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         request = image_request(spec)
+        log.info("edit %s %s", request.type, request.intensity)
         results = self._generate(image, [request])
         if not results:
             raise EngineError("MIID returned no image")

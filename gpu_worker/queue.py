@@ -1,9 +1,9 @@
 """Redis job queue.
 
-The oldest open challenge is drained before a newer one starts. Inside that
-challenge the order is face image, screen image, then voice. A job id is
-moved onto gw:processing so a crash can be requeued. File bytes are never
-written here.
+Every queued face runs before any screen or voice job. The validator grades
+the five faces inside 1200s, and a voice clip does not raise that score.
+Among faces, the oldest challenge is first. A job id is moved onto
+gw:processing so a crash can be requeued. File bytes are never written here.
 """
 
 from __future__ import annotations
@@ -128,36 +128,34 @@ class JobQueue:
         }
 
     def claim_next(self, worker_id: str) -> dict[str, Any] | None:
-        """Claim the next job of the oldest open challenge.
+        """Claim the next face, or a screen or voice only when no face is queued.
 
-        A newer face request must not cut in front of screen or voice jobs
-        that the current round still has queued. The miner collects one
-        round at a time, and a cut-in leaves that round short of 100%.
+        A newer face jumps ahead of an older round's voice and screen. Those
+        do not add to the live face grade, and a missing face is a zero.
         """
-        for _ in range(2):
-            challenge_id = self._oldest_queued_challenge()
-            if not challenge_id:
-                return None
-            for queue in POP_ORDER:
+        for queue in POP_ORDER:
+            for _ in range(2):
+                challenge_id = self._oldest_queued_challenge(queue)
+                if not challenge_id:
+                    break
                 job = self._take(queue, challenge_id, worker_id)
                 if job is not None:
                     return job
         return None
 
-    def _oldest_queued_challenge(self) -> str | None:
-        """Challenge whose earliest queued job has been waiting the longest."""
+    def _oldest_queued_challenge(self, queue: str) -> str | None:
+        """Oldest challenge that still has a job in this one queue."""
         best_id: str | None = None
         best_rank: tuple[int, int] | None = None
-        for queue in POP_ORDER:
-            for job_id in self.redis.lrange(queue, 0, -1) or []:
-                job = self.load(job_id)
-                if job is None or job["status"] not in {"queued", ""}:
-                    continue
-                rank = self._challenge_rank(job)
-                challenge_id = job["challenge_id"]
-                if best_rank is None or rank < best_rank:
-                    best_rank = rank
-                    best_id = challenge_id
+        for job_id in self.redis.lrange(queue, 0, -1) or []:
+            job = self.load(job_id)
+            if job is None or job["status"] not in {"queued", ""}:
+                continue
+            rank = self._challenge_rank(job)
+            challenge_id = job["challenge_id"]
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_id = challenge_id
         return best_id
 
     def _challenge_rank(self, job: dict[str, Any]) -> tuple[int, int]:

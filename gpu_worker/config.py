@@ -73,7 +73,7 @@ QUEUE_KEYS = {
     "screen": "gw:q:screen",
     "voice": "gw:q:voice",
 }
-# Inside one challenge: face images, then the screen image, then voice clips.
+# Faces of every challenge, then screen images, then voice clips.
 POP_ORDER = ("gw:q:face", "gw:q:screen", "gw:q:voice")
 PROCESSING_KEY = "gw:processing"
 WAKE_KEY = "gw:wake"

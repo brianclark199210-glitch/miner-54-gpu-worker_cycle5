@@ -114,7 +114,11 @@ class FlowTest(unittest.TestCase):
         # miner/generate_variations.py reads these with getattr, not dict.get.
         self.assertEqual(getattr(request, "type", None), "pose_edit+expression_edit")
         self.assertEqual(request.intensity, "far")
-        self.assertIn("near profile", request.detail)
+        self.assertIn("only slightly", request.description)
+        self.assertIn("strongly", request.description)
+        self.assertIn("near profile", request.description)
+        self.assertIn("same background", request.description)
+        self.assertIn("same lighting", request.description)
 
     def test_file_client_reuses_a_deleted_input(self):
         from gpu_worker.fileclient import FileClient, FileClientError
@@ -172,7 +176,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(third["kind"], "voice")
         self.assertIsNone(self.queue.claim_next("worker-a"))
 
-    def test_an_open_challenge_finishes_before_a_newer_face(self):
+    def test_a_newer_face_runs_before_an_older_voice(self):
         older_face = build_job(
             challenge_id="older",
             kind="face",
@@ -203,10 +207,19 @@ class FlowTest(unittest.TestCase):
         third = self.queue.claim_next("worker-a")
         self.assertEqual(first["challenge_id"], "older")
         self.assertEqual(first["kind"], "face")
-        self.assertEqual(second["challenge_id"], "older")
-        self.assertEqual(second["kind"], "voice")
-        self.assertEqual(third["challenge_id"], "newer")
-        self.assertEqual(third["kind"], "face")
+        self.assertEqual(second["challenge_id"], "newer")
+        self.assertEqual(second["kind"], "face")
+        self.assertEqual(third["challenge_id"], "older")
+        self.assertEqual(third["kind"], "voice")
+
+    def test_background_out_keeps_pose_and_says_outdoors(self):
+        from gpu_worker.jobs import face_prompt
+
+        prompt = face_prompt("background_out", "far").lower()
+        self.assertIn("outdoors", prompt)
+        self.assertIn("same head pose", prompt)
+        self.assertIn("same facial expression", prompt)
+        self.assertNotIn("turn the head", prompt)
 
     def test_rejects_a_screen_with_one_cue(self):
         with self.assertRaises(JobError):
