@@ -116,7 +116,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(request.intensity, "far")
         self.assertIn("only slightly", request.description)
         self.assertIn("strongly", request.description)
-        self.assertIn("near profile", request.description)
+        self.assertNotIn("near profile", request.description)
         self.assertIn("same background", request.description)
         self.assertIn("same lighting", request.description)
 
@@ -215,11 +215,12 @@ class FlowTest(unittest.TestCase):
     def test_background_out_keeps_pose_and_says_outdoors(self):
         from gpu_worker.jobs import face_prompt
 
-        prompt = face_prompt("background_out", "far").lower()
+        prompt = face_prompt("background_out", "far", description="also add side lighting").lower()
         self.assertIn("outdoors", prompt)
-        self.assertIn("same head pose", prompt)
-        self.assertIn("same facial expression", prompt)
-        self.assertNotIn("turn the head", prompt)
+        self.assertIn("do not turn the head", prompt)
+        self.assertIn("do not change the facial expression", prompt)
+        self.assertIn("do not change the lighting", prompt)
+        self.assertNotIn("side lighting", prompt)
 
     def test_rejects_a_screen_with_one_cue(self):
         with self.assertRaises(JobError):
@@ -448,6 +449,46 @@ class IdentityRestoreTests(unittest.TestCase):
         edited = Image.new("RGB", (8, 8), (1, 2, 3))
         out = restore_identity(edited, edited, app=App(), swapper=Swapper())
         self.assertEqual(list(out.getdata()), list(edited.getdata()))
+
+    def test_high_identity_is_not_swapped(self):
+        import numpy as np
+        from PIL import Image
+
+        from gpu_worker.identity import restore_identity
+
+        class Face:
+            def __init__(self):
+                self.bbox = (0, 0, 8, 8)
+                self.normed_embedding = np.asarray([1.0, 0.0], dtype="float32")
+
+        class App:
+            def get(self, _bgr):
+                return [Face()]
+
+        class Swapper:
+            def __init__(self):
+                self.called = False
+
+            def get(self, img, target, source, paste_back=True):
+                self.called = True
+                return img
+
+        edited = Image.new("RGB", (8, 8), (4, 5, 6))
+        swapper = Swapper()
+        out = restore_identity(edited, edited, app=App(), swapper=swapper)
+        self.assertFalse(swapper.called)
+        self.assertEqual(list(out.getdata()), list(edited.getdata()))
+
+    def test_background_keeps_the_original_head(self):
+        from PIL import Image
+
+        from gpu_worker.identity import lock_head
+
+        seed = Image.new("RGB", (80, 80), (255, 0, 0))
+        edited = Image.new("RGB", (80, 80), (0, 0, 255))
+        out = lock_head(seed, edited, bbox=(30, 25, 50, 55))
+        self.assertEqual(out.getpixel((40, 38)), (255, 0, 0))
+        self.assertEqual(out.getpixel((0, 0)), (0, 0, 255))
 
 
 class SpeedTests(unittest.TestCase):

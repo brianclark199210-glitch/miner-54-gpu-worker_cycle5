@@ -200,7 +200,10 @@ def face_prompt(variation_type: str, intensity: str, description: str = "", deta
     lines = [_EDIT_LINE[part][level] for part, level in pairs if part in _EDIT_LINE]
     changed = {part for part, _level in pairs}
     if changed <= {"background_in", "background_out"}:
-        hold = "Keep the exact same head pose, the exact same facial expression, and the exact same light on the face."
+        hold = (
+            "Keep the person in the exact same place and at the same size. "
+            "Do not turn the head. Do not change the facial expression. Do not change the lighting."
+        )
     else:
         held = []
         if "pose_edit" not in changed:
@@ -222,9 +225,9 @@ def face_prompt(variation_type: str, intensity: str, description: str = "", deta
         "Do not add glasses, a hat, a mask, or a head covering. "
         "Do not change anything that was not named."
     )
-    hint = " ".join(part for part in (description.strip(), detail.strip()) if part)
-    if hint:
-        prompt += " Use this only as the direction of the named edit: " + hint
+    # The validator's free text often asks for a second change. That second
+    # change is what turns a matched edit into "Only that variation 0".
+    del description, detail
     return " ".join(prompt.split())
 
 

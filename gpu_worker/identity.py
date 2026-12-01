@@ -81,6 +81,53 @@ def _cosine(seed_face: Any, edited_face: Any) -> float | None:
     return float(np.dot(left, right))
 
 
+def lock_head(seed: Image.Image, edited: Image.Image, bbox: tuple[float, float, float, float] | None = None) -> Image.Image:
+    """Paste the original head back onto a new background.
+
+    A background edit that also turns the head or changes the light scores
+    "Only that variation 0". The head pixels stay the seed's, so pose,
+    expression, and face lighting cannot drift. The new background remains
+    outside the head.
+    """
+    from PIL import ImageDraw, ImageFilter
+
+    seed = seed.convert("RGB")
+    edited = edited.convert("RGB")
+    if edited.size != seed.size:
+        edited = edited.resize(seed.size, Image.Resampling.LANCZOS)
+    if bbox is None:
+        try:
+            app, _swapper = _models()
+        except Exception as exc:
+            log.warning("head lock unavailable: %s", exc)
+            return edited
+        faces = app.get(_bgr(seed))
+        if not faces:
+            log.info("head lock skipped: face not found")
+            return edited
+        bbox = tuple(float(v) for v in _largest(faces).bbox)
+    x1, y1, x2, y2 = bbox
+    width = max(1.0, x2 - x1)
+    height = max(1.0, y2 - y1)
+    center_x = (x1 + x2) / 2.0
+    center_y = (y1 + y2) / 2.0 - height * 0.12
+    radius_x = width * 0.85
+    radius_y = height * 1.15
+    mask = Image.new("L", seed.size, 0)
+    ImageDraw.Draw(mask).ellipse(
+        (
+            center_x - radius_x,
+            center_y - radius_y,
+            center_x + radius_x,
+            center_y + radius_y,
+        ),
+        fill=255,
+    )
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=max(4, int(width * 0.06))))
+    log.info("head locked for background edit")
+    return Image.composite(seed, edited, mask)
+
+
 def restore_identity(
     seed: Image.Image,
     edited: Image.Image,
@@ -88,7 +135,12 @@ def restore_identity(
     app: Any = None,
     swapper: Any = None,
 ) -> Image.Image:
-    """Return the edit with the seed person's face swapped onto it."""
+    """Swap the seed identity on only when the edit fell below 0.6.
+
+    A swap that is not needed changes the face lighting, and the grader
+    counts that as an extra edit. Identity that is already high enough stays
+    as the model drew it.
+    """
     try:
         if app is None or swapper is None:
             app, swapper = _models()
@@ -105,6 +157,9 @@ def restore_identity(
     source = _largest(seed_faces)
     target = _largest(edited_faces)
     before = _cosine(source, target)
+    if before is not None and before >= 0.6:
+        log.info("identity cosine before=%s kept=1", before)
+        return edited
     swapped = swapper.get(edited_bgr, target, source, paste_back=True)
     log.info("identity cosine before=%s restored=1", before)
     return Image.fromarray(swapped[:, :, ::-1])

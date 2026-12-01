@@ -225,9 +225,9 @@ def serve(settings: Settings | None = None) -> None:
             time.monotonic() - started,
         )
 
-    def finish_image(job, seed, edited, restore: bool, started: float) -> None:
+    def finish_image(job, seed, edited, variation: str, started: float) -> None:
         try:
-            png = image_engine.encode(seed, edited, restore)
+            png = image_engine.encode(seed, edited, variation)
             uploaded = files.put(png, "image/png", filename=f"{job['kind']}.png")
             result = {
                 "id": job["id"],
@@ -321,8 +321,8 @@ def serve(settings: Settings | None = None) -> None:
                     release_voice()
                 started = time.monotonic()
                 data, _content_type = files.get(job["input_file_id"])
-                seed, edited, restore = image_engine.render(data, job["spec"])
-                overlap.handoff(finish_image, job, seed, edited, restore, started)
+                seed, edited, variation = image_engine.render(data, job["spec"])
+                overlap.handoff(finish_image, job, seed, edited, variation, started)
             except (EngineError, FileClientError) as exc:
                 if job is None:
                     log.error("worker loop error: %s", exc)

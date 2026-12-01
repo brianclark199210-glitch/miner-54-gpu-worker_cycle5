@@ -162,10 +162,14 @@ class MiidImageEngine(ImageEngine):
         results = self._generate(image, [request])
         if not results:
             raise EngineError("MIID returned no image")
-        return image, results[0]["image"], request.type != "screen_replay"
+        return image, results[0]["image"], request.type
 
-    def encode(self, seed, edited, restore: bool) -> bytes:
-        if restore:
+    def encode(self, seed, edited, variation: str) -> bytes:
+        if variation in {"background_in", "background_out"}:
+            from gpu_worker.identity import lock_head
+
+            edited = lock_head(seed, edited)
+        elif variation and variation != "screen_replay":
             from gpu_worker.identity import restore_identity
 
             edited = restore_identity(seed, edited)
@@ -174,8 +178,8 @@ class MiidImageEngine(ImageEngine):
         return out.getvalue()
 
     def generate(self, image_bytes: bytes, spec: dict[str, Any]) -> bytes:
-        seed, edited, restore = self.render(image_bytes, spec)
-        return self.encode(seed, edited, restore)
+        seed, edited, variation = self.render(image_bytes, spec)
+        return self.encode(seed, edited, variation)
 
 
 class MissingVoiceEngine(VoiceEngine):
