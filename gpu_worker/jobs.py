@@ -133,67 +133,82 @@ def _as_str_list(value: Any, name: str) -> list[str]:
 _EDIT_LINE = {
     "background_out": {
         "light": (
-            "Take a new outdoor photograph of this same person. "
-            "Replace the whole backdrop, including any white studio background, with open sky and daylight. "
-            "The old backdrop is gone from every edge, not only the corners. "
-            "Daylight lights the face so the face matches the outdoors. "
-            "Keep the same head angle and the same expression. "
-            "This is a new photo, not a cutout and not the original portrait pasted on a scene."
+            "Fully redraw this person in a new outdoor photograph. "
+            "Open sky and daylight fill every edge. The white studio backdrop is gone. "
+            "Daylight color is on the skin and clothes. Same head angle and expression. "
+            "Do not paste, cut out, or leave a white halo around the head."
         ),
         "medium": (
-            "Take a new outdoor photograph of this same person in a different outdoor place. "
-            "Sky surrounds the person. There is no room, no wall, and no white studio backdrop anywhere. "
-            "Sunlight lights the face and matches the outdoor scene. "
-            "Keep the same head angle and the same expression. "
-            "This is a new photo, not a cutout."
+            "Fully redraw this person outdoors in a different place. "
+            "Sky and outdoor scenery surround them. No wall and no white studio left. "
+            "Sunlight colors the face. Same head angle and expression. "
+            "Do not paste or cut out the original portrait."
         ),
         "far": (
-            "Take a new outdoor photograph of this same person in a completely different landscape. "
-            "Wide sky, sun, and distant outdoor scenery fill the frame behind them. "
-            "No indoor wall and no white backdrop remain. "
-            "Strong daylight lights the face and matches the landscape. "
-            "Keep the same head angle and the same expression. "
-            "This is a new photo, not a cutout."
+            "Fully redraw this person in a different outdoor landscape. "
+            "Wide sky and distant scenery fill the frame. No indoor wall remains. "
+            "Strong daylight colors the face. Same head angle and expression. "
+            "Do not paste or cut out the original portrait."
         ),
     },
     "background_in": {
         "light": (
-            "Take a new indoor photograph of this same person. "
-            "Replace the whole backdrop, including any white studio background, with a real room. "
-            "Walls are visible and there is no sky. "
-            "Indoor light falls on the face and matches the room. "
-            "Keep the same head angle and the same expression. "
-            "This is a new photo, not a cutout and not the original portrait pasted on a scene."
+            "Fully redraw this person in a new indoor photograph. "
+            "A real room with walls replaces every part of the white studio backdrop. No sky. "
+            "The room's light colors the skin and clothes. Same head angle and expression. "
+            "Do not paste, cut out, or leave a white halo around the head."
         ),
         "medium": (
-            "Take a new indoor photograph of this same person in a different room. "
-            "Walls and a ceiling replace the entire old backdrop. There is no sky and no white studio background. "
-            "The room's light falls on the face. "
-            "Keep the same head angle and the same expression. "
-            "This is a new photo, not a cutout."
+            "Fully redraw this person in a different indoor room. "
+            "Walls and ceiling replace the entire old backdrop. No sky and no white studio. "
+            "The room's light colors the face. Same head angle and expression. "
+            "Do not paste or cut out the original portrait."
         ),
         "far": (
-            "Take a new indoor photograph of this same person in a completely different room. "
-            "The whole frame behind them is that room, with no sky and no white backdrop left. "
-            "The room's light is obvious on the face. "
-            "Keep the same head angle and the same expression. "
-            "This is a new photo, not a cutout."
+            "Fully redraw this person in a completely different indoor room. "
+            "The whole frame behind them is that room. No sky and no white backdrop. "
+            "The room's light is obvious on the face. Same head angle and expression. "
+            "Do not paste or cut out the original portrait."
         ),
     },
     "lighting_edit": {
-        "light": "Change the lighting only slightly: a small warm or cool shift, same direction and almost the same brightness.",
-        "medium": "Change the lighting clearly: the light comes from a different side, so one side of the scene is brighter.",
-        "far": "Change the lighting dramatically: a strong key light from one side and a deep shadow on the other, obvious at a glance.",
+        "light": (
+            "Change the lighting in a way a viewer notices immediately: "
+            "a clear warm-to-cool color shift on the face, not a tiny tint."
+        ),
+        "medium": (
+            "Change the lighting clearly: the key light comes from a different side, "
+            "so one cheek is bright and the other is darker."
+        ),
+        "far": (
+            "Change the lighting dramatically: a hard key light from one side and a deep "
+            "shadow on the other, obvious at a glance."
+        ),
     },
     "pose_edit": {
-        "light": "Turn the head only slightly, about 10 degrees, so the pose is a little different but still almost facing the camera.",
-        "medium": "Turn the head to a three-quarter view, clearly not frontal and not a profile.",
-        "far": "Turn the head to a near-profile, so one cheek and the ear dominate. This must not look like a small turn.",
+        "light": (
+            "Turn the head about 20 degrees so the pose is clearly not the original frontal angle."
+        ),
+        "medium": (
+            "Turn the head to a three-quarter view, clearly not frontal and not a profile."
+        ),
+        "far": (
+            "Turn the head to a near-profile, so one cheek and the ear dominate. "
+            "This must not look like a small turn."
+        ),
     },
     "expression_edit": {
-        "light": "Change the expression only slightly, a small difference in the mouth, still close to the original expression.",
-        "medium": "Change the expression clearly, an obvious different emotion from the original.",
-        "far": "Change the expression strongly: a wide open-mouth smile or a deep frown that cannot be read as the original expression.",
+        "light": (
+            "Change the expression so the mouth and eyes are clearly different from the original, "
+            "still a mild emotion but not the same face."
+        ),
+        "medium": (
+            "Change the expression clearly to a different emotion that a viewer names at once."
+        ),
+        "far": (
+            "Change the expression strongly: a wide open-mouth smile or a deep frown that "
+            "cannot be read as the original expression."
+        ),
     },
 }
 

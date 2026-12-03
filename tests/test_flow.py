@@ -114,7 +114,7 @@ class FlowTest(unittest.TestCase):
         # miner/generate_variations.py reads these with getattr, not dict.get.
         self.assertEqual(getattr(request, "type", None), "pose_edit+expression_edit")
         self.assertEqual(request.intensity, "far")
-        self.assertIn("only slightly", request.description)
+        self.assertIn("20 degrees", request.description)
         self.assertIn("strongly", request.description)
         self.assertNotIn("near profile", request.description)
         self.assertIn("same background", request.description)
@@ -217,11 +217,11 @@ class FlowTest(unittest.TestCase):
 
         prompt = face_prompt("background_out", "far", description="also add side lighting").lower()
         self.assertIn("outdoor", prompt)
-        self.assertIn("new photo", prompt)
-        self.assertIn("daylight lights the face", prompt)
+        self.assertIn("fully redraw", prompt)
+        self.assertIn("daylight", prompt)
         self.assertIn("same head angle", prompt)
         self.assertNotIn("side lighting", prompt)
-        self.assertIn("not a cutout", prompt)
+        self.assertIn("do not paste", prompt)
 
     def test_rejects_a_screen_with_one_cue(self):
         with self.assertRaises(JobError):
@@ -483,7 +483,11 @@ class IdentityRestoreTests(unittest.TestCase):
     def test_a_copied_portrait_is_rejected(self):
         from PIL import Image
 
-        from gpu_worker.identity import portrait_was_copied
+        from gpu_worker.identity import (
+            break_studio_backdrop,
+            loosen_reference,
+            portrait_was_copied,
+        )
 
         seed = Image.new("RGB", (40, 40), (240, 240, 240))
         seed.putpixel((20, 16), (20, 30, 40))
@@ -492,6 +496,15 @@ class IdentityRestoreTests(unittest.TestCase):
         regenerated = Image.new("RGB", (40, 40), (30, 90, 40))
         self.assertTrue(portrait_was_copied(seed, pasted))
         self.assertFalse(portrait_was_copied(seed, regenerated))
+        wiped = break_studio_backdrop(seed, "background_out", strength="moderate")
+        self.assertEqual(wiped.size, seed.size)
+        self.assertNotEqual(list(wiped.getdata())[0], list(seed.getdata())[0])
+        hard = break_studio_backdrop(seed, "background_in", strength="hard")
+        light = break_studio_backdrop(seed, "background_in", strength="light")
+        self.assertEqual(hard.size, seed.size)
+        self.assertEqual(light.size, seed.size)
+        loose = loosen_reference(seed, "far")
+        self.assertEqual(loose.size, seed.size)
 
 
 class SpeedTests(unittest.TestCase):
