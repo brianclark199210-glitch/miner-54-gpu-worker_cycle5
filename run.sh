@@ -42,6 +42,29 @@ if [[ -z "${FILE_API_TOKEN:-}" ]]; then
   exit 1
 fi
 
+export PYTHONUNBUFFERED=1
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+# Model weights go on the volume. The container disk is too small for FLUX.
+export HF_HOME="${HF_HOME:-/workspace/.hf_home}"
+
+PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"
+if [[ ! -x "$PYTHON" ]]; then
+  echo "Python virtualenv is missing at $ROOT/.venv" >&2
+  exit 1
+fi
+
+is_local() {
+  local url="$1"
+  [[ "$url" == *127.0.0.1* || "$url" == *localhost* ]]
+}
+
+have_docker() {
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    return 0
+  fi
+  command -v sudo >/dev/null 2>&1 && sudo docker info >/dev/null 2>&1
+}
+
 compose() {
   if docker info >/dev/null 2>&1; then
     docker compose "$@"
@@ -50,24 +73,66 @@ compose() {
   fi
 }
 
-# The GPU host uses the VPS file API and Redis. Compose is only for a local stack.
+start_host_redis() {
+  if ! is_local "$redis_url"; then
+    return 0
+  fi
+  if command -v redis-cli >/dev/null 2>&1 \
+    && redis-cli -h 127.0.0.1 -p 6379 ping 2>/dev/null | grep -qx PONG; then
+    return 0
+  fi
+  if ! command -v redis-server >/dev/null 2>&1; then
+    echo "redis-server is not installed and Docker is not available." >&2
+    return 0
+  fi
+  mkdir -p "$ROOT/data/redis"
+  redis-server \
+    --daemonize yes \
+    --bind 127.0.0.1 \
+    --port 6379 \
+    --protected-mode yes \
+    --appendonly yes \
+    --dir "$ROOT/data/redis" \
+    --pidfile "$ROOT/data/redis/redis.pid" \
+    --logfile "$ROOT/data/redis/redis.log"
+}
+
+start_host_file_api() {
+  if ! is_local "$file_api_url"; then
+    return 0
+  fi
+  if "$PYTHON" - <<'PY' >/dev/null 2>&1
+import os
+import urllib.request
+url = os.environ["FILE_API_URL"].rstrip("/") + "/health"
+urllib.request.urlopen(url, timeout=2).read()
+PY
+  then
+    return 0
+  fi
+  if pgrep -f '[p]ython -m gpu_worker file-api' >/dev/null 2>&1; then
+    return 0
+  fi
+  mkdir -p "$ROOT/data/files"
+  nohup "$PYTHON" -m gpu_worker file-api >>"$ROOT/data/file-api.log" 2>&1 &
+  disown || true
+}
+
+# The GPU host uses the VPS file API and Redis. A local stack is only for
+# localhost URLs. This container has no Docker, so that stack runs on the host.
 redis_url="${REDIS_URL:-}"
 file_api_url="${FILE_API_URL:-}"
-if [[ "$redis_url" == *127.0.0.1* || "$redis_url" == *localhost* \
-   || "$file_api_url" == *127.0.0.1* || "$file_api_url" == *localhost* ]]; then
-  if ! compose ps --status running --services 2>/dev/null | grep -qx redis \
-    || ! compose ps --status running --services 2>/dev/null | grep -qx file-api; then
-    compose up -d
+if is_local "$redis_url" || is_local "$file_api_url"; then
+  if have_docker; then
+    if ! compose ps --status running --services 2>/dev/null | grep -qx redis \
+      || ! compose ps --status running --services 2>/dev/null | grep -qx file-api; then
+      compose up -d
+    fi
+  else
+    echo "Docker is not available. Starting Redis and the file API on the host." >&2
+    start_host_redis
+    start_host_file_api
   fi
-fi
-
-export PYTHONUNBUFFERED=1
-export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-
-PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"
-if [[ ! -x "$PYTHON" ]]; then
-  echo "Python virtualenv is missing at $ROOT/.venv" >&2
-  exit 1
 fi
 
 # The miner serves files on 8088. Stay up and retry if that process is down
