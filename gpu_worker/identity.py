@@ -116,6 +116,8 @@ _BACKDROP_STRENGTH = {
     "moderate": {"keep_scale": 0.82, "blur": 1.1, "rx": 0.30, "ry": 0.40, "noise": 16.0},
     "light": {"keep_scale": 0.92, "blur": 0.7, "rx": 0.34, "ry": 0.46, "noise": 12.0},
     "edge": {"keep_scale": 0.97, "blur": 0.4, "rx": 0.40, "ry": 0.52, "noise": 8.0},
+    # Outdoor retries that already changed the scene but lost AdaFace.
+    "lock": {"keep_scale": 0.99, "blur": 0.25, "rx": 0.42, "ry": 0.55, "noise": 6.0},
 }
 
 
@@ -199,11 +201,13 @@ def loosen_reference(image: Image.Image, intensity: str = "medium") -> Image.Ima
 
     A sharp reference plus 4 distilled steps often scores -2 (no variation).
     A mild blur/noise still leaves identity for restore_identity to catch.
+    ``hold`` is the second pass: enough noise to turn a head, not enough
+    blur to erase a smile that the first pass just drew.
     """
     import numpy as np
     from PIL import ImageFilter
 
-    amount = {"light": 0.45, "medium": 0.7, "far": 1.0}.get(intensity, 0.7)
+    amount = {"hold": 0.2, "light": 0.45, "medium": 0.7, "far": 1.0}.get(intensity, 0.7)
     rgb = image.convert("RGB")
     soft = rgb.filter(ImageFilter.GaussianBlur(radius=0.8 + amount))
     arr = np.asarray(soft, dtype="float32")
@@ -237,7 +241,21 @@ def portrait_was_copied(seed: Image.Image, edited: Image.Image, limit: float = 2
     return center < limit
 
 
-def background_quality(seed: Image.Image, edited: Image.Image) -> str:
+def identity_floor(kind: str) -> float:
+    """InsightFace floor used as a stand-in for the grader's AdaFace bit.
+
+    Outdoor daylight moves AdaFace under the bit while InsightFace is still
+    above 0.60. Those uploads are identity bit 0 with the scene change seen.
+    A higher outdoor floor sends that frame back for another, closer face.
+    """
+    if kind == "background_out":
+        return 0.68
+    if kind == "background_in":
+        return 0.64
+    return 0.60
+
+
+def background_quality(seed: Image.Image, edited: Image.Image, *, kind: str = "") -> str:
     """Return ok, or the reason a background must not be uploaded.
 
     -5 is duplicate-level face identity with a background change.
@@ -250,13 +268,323 @@ def background_quality(seed: Image.Image, edited: Image.Image) -> str:
     if cosine is None:
         log.info("background face cosine=none")
         return "no-face"
-    log.info("background face cosine=%.4f", cosine)
+    floor = identity_floor(kind)
+    log.info("background face cosine=%.4f floor=%.2f kind=%s", cosine, floor, kind or "-")
     if cosine >= 0.93:
         return "duplicate-identity"
-    # Grader floor is 0.6. Stay at/above it so a passed check can be uploaded.
-    if cosine < 0.60:
+    if cosine < floor:
         return "low-identity"
     return "ok"
+
+
+def _ellipse_mask(width: int, height: int, cx: float, cy: float, rx: float, ry: float):
+    import numpy as np
+
+    yy, xx = np.ogrid[:height, :width]
+    face = ((xx - cx) / max(rx, 1.0)) ** 2 + ((yy - cy) / max(ry, 1.0)) ** 2
+    return np.clip((1.15 - face) / 0.45, 0.0, 1.0).astype("float32")
+
+
+def keep_skin_tone(seed: Image.Image, edited: Image.Image, amount: float = 0.55) -> Image.Image:
+    """Move face chroma toward the seed. Leave the new scene's luminance.
+
+    background_out is where identity bit 0 clusters. The scene change is
+    already visible; AdaFace drops because the skin hue moved. Chroma is
+    pulled back inside the face ellipse. The background pixels stay.
+    """
+    import numpy as np
+
+    seed = seed.convert("RGB")
+    edited = edited.convert("RGB")
+    if seed.size != edited.size:
+        seed = seed.resize(edited.size, Image.Resampling.LANCZOS)
+    width, height = edited.size
+    cx, cy, rx, ry = _face_center(edited, width, height)
+    mask = _ellipse_mask(width, height, cx, cy, rx, ry)[..., None]
+    seed_arr = np.asarray(seed, dtype="float32")
+    edit_arr = np.asarray(edited, dtype="float32")
+
+    def y_of(arr):
+        return arr[..., 0:1] * 0.299 + arr[..., 1:2] * 0.587 + arr[..., 2:3] * 0.114
+
+    y_edit = y_of(edit_arr)
+    y_seed = y_of(seed_arr)
+    mixed_chroma = (edit_arr - y_edit) * (1.0 - amount) + (seed_arr - y_seed) * amount
+    # A little of the seed luminance, so a blown daylight face can still match.
+    y_mix = y_edit * 0.85 + y_seed * 0.15
+    pulled = y_mix + mixed_chroma
+    out = edit_arr * (1.0 - mask) + pulled * mask
+    return Image.fromarray(np.clip(out, 0, 255).astype("uint8"), "RGB")
+
+
+def _kps(image: Image.Image):
+    """Five landmarks in full-image pixels, or None when detection is down."""
+    import numpy as np
+
+    try:
+        app, _swapper = _models()
+    except Exception as exc:
+        log.info("landmarks unavailable: %s", exc)
+        return None
+    score = _for_score(image)
+    faces = app.get(_bgr(score))
+    if not faces:
+        faces = app.get(_bgr(image))
+        score = image
+        if not faces:
+            return None
+    face = _largest(faces)
+    points = getattr(face, "kps", None)
+    if points is None or len(points) < 5:
+        return None
+    kps = np.asarray(points, dtype="float32")[:5].copy()
+    sx = image.size[0] / max(score.size[0], 1)
+    sy = image.size[1] / max(score.size[1], 1)
+    kps[:, 0] *= sx
+    kps[:, 1] *= sy
+    return kps
+
+
+def yaw_from_kps(kps) -> float:
+    """Nose offset from the eye midpoint, in units of eye distance. 0 is frontal."""
+    import math
+
+    eye = math.hypot(float(kps[1][0] - kps[0][0]), float(kps[1][1] - kps[0][1]))
+    eye_mid_x = (float(kps[0][0]) + float(kps[1][0])) * 0.5
+    return (float(kps[2][0]) - eye_mid_x) / max(eye, 1.0)
+
+
+def pose_shift_enough(seed_kps, edit_kps, intensity: str) -> bool:
+    """True when yaw moved by about the bin the grader calls pose."""
+    need = {"light": 0.07, "medium": 0.16, "far": 0.28}.get(intensity, 0.16)
+    return abs(yaw_from_kps(edit_kps) - yaw_from_kps(seed_kps)) >= need
+
+
+def pose_landed(seed: Image.Image, edited: Image.Image, intensity: str) -> bool:
+    """False only when both faces have landmarks and the head barely turned.
+
+    A missing detector must not force another FLUX pass.
+    """
+    seed_kps = _kps(seed)
+    edit_kps = _kps(edited)
+    if seed_kps is None or edit_kps is None:
+        return True
+    moved = pose_shift_enough(seed_kps, edit_kps, intensity)
+    log.info(
+        "pose yaw seed=%.3f edit=%.3f enough=%s intensity=%s",
+        yaw_from_kps(seed_kps),
+        yaw_from_kps(edit_kps),
+        moved,
+        intensity,
+    )
+    return moved
+
+
+def _mouth_ratio(kps) -> float:
+    import math
+
+    eye = math.hypot(float(kps[1][0] - kps[0][0]), float(kps[1][1] - kps[0][1]))
+    mouth = math.hypot(float(kps[4][0] - kps[3][0]), float(kps[4][1] - kps[3][1]))
+    return mouth / max(eye, 1.0)
+
+
+def nudge_smile(image: Image.Image, kps, strength: float) -> Image.Image:
+    """Pull the mouth corners out and up. Used only when the smile did not land."""
+    import math
+
+    import numpy as np
+
+    arr = np.asarray(image.convert("RGB"), dtype="float32")
+    height, width = arr.shape[:2]
+    eye = math.hypot(float(kps[1][0] - kps[0][0]), float(kps[1][1] - kps[0][1]))
+    move = float(strength) * max(eye, 1.0)
+    sigma2 = (max(eye, 1.0) * 0.28) ** 2
+    yy, xx = np.mgrid[0:height, 0:width]
+    disp_x = np.zeros((height, width), dtype="float32")
+    disp_y = np.zeros((height, width), dtype="float32")
+    # Left corner goes left and up; right corner goes right and up.
+    for corner, dx, dy in (
+        (kps[3], -move, -move * 0.65),
+        (kps[4], move, -move * 0.65),
+    ):
+        weight = np.exp(-((xx - float(corner[0])) ** 2 + (yy - float(corner[1])) ** 2) / (2.0 * sigma2))
+        disp_x += (dx * weight).astype("float32")
+        disp_y += (dy * weight).astype("float32")
+    map_x = np.clip(xx - disp_x, 0, width - 1)
+    map_y = np.clip(yy - disp_y, 0, height - 1)
+    x0 = np.floor(map_x).astype("int32")
+    y0 = np.floor(map_y).astype("int32")
+    x1 = np.clip(x0 + 1, 0, width - 1)
+    y1 = np.clip(y0 + 1, 0, height - 1)
+    wx = (map_x - x0)[..., None]
+    wy = (map_y - y0)[..., None]
+    sampled = (
+        arr[y0, x0] * (1.0 - wx) * (1.0 - wy)
+        + arr[y0, x1] * wx * (1.0 - wy)
+        + arr[y1, x0] * (1.0 - wx) * wy
+        + arr[y1, x1] * wx * wy
+    )
+    return Image.fromarray(np.clip(sampled, 0, 255).astype("uint8"), "RGB")
+
+
+def restore_mouth(source: Image.Image, edited: Image.Image, kps=None) -> Image.Image:
+    """Put the pre-swap mouth back onto the identity-restored face.
+
+    Inswapper keeps the head angle and pulls a light smile back toward the
+    seed. The pixels the model drew for the mouth are the expression the
+    grader has to see, including on a near-profile where a 2D warp is wrong.
+    """
+    import math
+
+    import numpy as np
+
+    if kps is None:
+        kps = _kps(edited)
+    if kps is None:
+        return edited
+    source = source.convert("RGB")
+    edited = edited.convert("RGB")
+    if source.size != edited.size:
+        source = source.resize(edited.size, Image.Resampling.LANCZOS)
+    eye = math.hypot(float(kps[1][0] - kps[0][0]), float(kps[1][1] - kps[0][1]))
+    sigma2 = (max(eye, 1.0) * 0.22) ** 2
+    height, width = edited.size[1], edited.size[0]
+    yy, xx = np.mgrid[0:height, 0:width]
+    mid = (np.asarray(kps[3], dtype="float32") + np.asarray(kps[4], dtype="float32")) * 0.5
+    lower = mid.copy()
+    lower[1] += max(eye, 1.0) * 0.10
+    mask = np.zeros((height, width), dtype="float32")
+    for point in (kps[3], kps[4], mid, lower):
+        weight = np.exp(
+            -((xx - float(point[0])) ** 2 + (yy - float(point[1])) ** 2) / (2.0 * sigma2)
+        )
+        mask = np.maximum(mask, weight.astype("float32"))
+    mask = mask[..., None]
+    src = np.asarray(source, dtype="float32")
+    dst = np.asarray(edited, dtype="float32")
+    out = dst * (1.0 - mask) + src * mask
+    return Image.fromarray(np.clip(out, 0, 255).astype("uint8"), "RGB")
+
+
+def ensure_expression(seed: Image.Image, edited: Image.Image, intensity: str) -> Image.Image:
+    """Restore a smile the model or the identity swap flattened.
+
+    A large yaw makes a 2D mouth warp look like a second face. Far pose plus
+    a light expression is handled by the prompt, not by this warp.
+    """
+    seed_kps = _kps(seed)
+    edit_kps = _kps(edited)
+    if seed_kps is None or edit_kps is None:
+        return edited
+    if abs(yaw_from_kps(edit_kps)) >= 0.22:
+        log.info("expression nudge skipped: yaw=%.3f", yaw_from_kps(edit_kps))
+        return edited
+    delta = _mouth_ratio(edit_kps) - _mouth_ratio(seed_kps)
+    need = {"light": 0.05, "medium": 0.10, "far": 0.16}.get(intensity, 0.10)
+    if delta >= need:
+        log.info("expression already moved mouth-ratio delta=%.3f", delta)
+        return edited
+    strength = {"light": 0.08, "medium": 0.14, "far": 0.22}.get(intensity, 0.14)
+    log.info("expression nudge intensity=%s delta=%.3f", intensity, delta)
+    return nudge_smile(edited, edit_kps, strength)
+
+
+def _light_balance(image: Image.Image) -> float:
+    """Left-minus-right luminance inside the face ellipse, scaled by the mean."""
+    import numpy as np
+
+    arr = np.asarray(image.convert("RGB"), dtype="float32")
+    height, width = arr.shape[:2]
+    cx, cy, rx, ry = _face_center(image, width, height)
+    mask = _ellipse_mask(width, height, cx, cy, rx, ry)
+    lum = arr[..., 0] * 0.299 + arr[..., 1] * 0.587 + arr[..., 2] * 0.114
+    columns = np.arange(width, dtype="float32")[None, :]
+    left = mask * (columns < cx)
+    right = mask * (columns >= cx)
+    left_mean = float((lum * left).sum() / max(float(left.sum()), 1.0))
+    right_mean = float((lum * right).sum() / max(float(right.sum()), 1.0))
+    return (left_mean - right_mean) / max((left_mean + right_mean) * 0.5, 1.0)
+
+
+def apply_lighting(image: Image.Image, intensity: str, direction: int = 1) -> Image.Image:
+    """Key light on one cheek, shadow on the other. Background pixels stay.
+
+    direction > 0 lights the viewer's left. The face ellipse is the only
+    region touched, so this does not become a background edit.
+    """
+    import numpy as np
+
+    gains = {
+        "light": (1.18, 0.90, 12.0),
+        "medium": (1.38, 0.68, 22.0),
+        "far": (1.62, 0.48, 34.0),
+    }.get(intensity, (1.38, 0.68, 22.0))
+    bright, dark, cast = gains
+    arr = np.asarray(image.convert("RGB"), dtype="float32")
+    height, width = arr.shape[:2]
+    cx, cy, rx, ry = _face_center(image, width, height)
+    mask = _ellipse_mask(width, height, cx, cy, rx, ry)[..., None]
+    columns = np.arange(width, dtype="float32")[None, :, None]
+    # Positive side is the cheek that receives the key. Flip to light the other cheek.
+    side = np.clip((cx - columns) / max(rx, 1.0), -1.0, 1.0)
+    if direction < 0:
+        side = -side
+    # side > 0 on the bright cheek.
+    gain = 1.0 + (bright - 1.0) * np.clip(side, 0.0, 1.0) + (dark - 1.0) * np.clip(-side, 0.0, 1.0)
+    warm = np.zeros_like(arr)
+    warm[..., 0] = cast
+    warm[..., 1] = cast * 0.35
+    warm[..., 2] = -cast * 0.45
+    lit = arr * gain + warm * np.clip(side, 0.0, 1.0)
+    out = arr * (1.0 - mask) + lit * mask
+    return Image.fromarray(np.clip(out, 0, 255).astype("uint8"), "RGB")
+
+
+def ensure_lighting(seed: Image.Image, edited: Image.Image, intensity: str) -> Image.Image:
+    """Add a side key only when the face light has not moved enough for the bin."""
+    need = {"light": 0.055, "medium": 0.11, "far": 0.20}.get(intensity, 0.11)
+    base = _light_balance(seed)
+    now = _light_balance(edited)
+    if abs(now - base) >= need:
+        log.info("lighting already moved balance %.3f -> %.3f", base, now)
+        return edited
+    left = apply_lighting(edited, intensity, direction=1)
+    right = apply_lighting(edited, intensity, direction=-1)
+    left_delta = abs(_light_balance(left) - base)
+    right_delta = abs(_light_balance(right) - base)
+    chosen = left if left_delta >= right_delta else right
+    log.info(
+        "lighting applied intensity=%s balance %.3f -> %.3f",
+        intensity,
+        now,
+        _light_balance(chosen),
+    )
+    return chosen
+
+
+def lock_attributes(
+    seed: Image.Image,
+    edited: Image.Image,
+    spec: dict,
+    drawn: Image.Image | None = None,
+) -> Image.Image:
+    """Put expression and lighting back after identity restore.
+
+    Inswapper keeps identity and also pulls a light smile and the new key
+    light back toward the seed. Expression is the edit that goes missing;
+    lighting is the next. Both are re-checked here, after the swap.
+    ``drawn`` is the face before the swap, mouth included.
+    """
+    from gpu_worker.jobs import intensity_pairs
+
+    levels = dict(intensity_pairs(str(spec.get("variation_type") or ""), str(spec.get("intensity") or "")))
+    if "expression_edit" in levels:
+        if drawn is not None and drawn is not edited:
+            edited = restore_mouth(drawn, edited)
+        edited = ensure_expression(seed, edited, levels["expression_edit"])
+    if "lighting_edit" in levels:
+        edited = ensure_lighting(seed, edited, levels["lighting_edit"])
+    return edited
 
 
 def restore_identity(

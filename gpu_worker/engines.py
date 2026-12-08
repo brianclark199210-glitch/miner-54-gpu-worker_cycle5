@@ -82,7 +82,7 @@ class _ImageRequest:
         self.detail = detail
 
 
-def image_request(spec: dict[str, Any]) -> _ImageRequest:
+def image_request(spec: dict[str, Any], *, keep_current_expression: bool = False) -> _ImageRequest:
     """Build the object miner.generate_variations expects for one edit."""
     variation = str(spec.get("variation_type") or "")
     intensity = str(spec.get("intensity") or "medium")
@@ -103,6 +103,7 @@ def image_request(spec: dict[str, Any]) -> _ImageRequest:
             intensity,
             description=str(spec.get("description") or ""),
             detail=str(spec.get("detail") or ""),
+            keep_current_expression=keep_current_expression,
         ),
         detail="",
     )
@@ -173,26 +174,24 @@ class MiidImageEngine(ImageEngine):
         request = image_request(spec)
         log.info("edit %s %s", request.type, request.intensity)
         if request.type in {"background_in", "background_out"}:
-            from gpu_worker.identity import background_quality, break_studio_backdrop
-
-            # Claim drops when we reject backgrounds. Generate a real new scene
-            # while holding identity in 0.60–0.93. Low-identity → keep MORE face
-            # next. Paste/duplicate → one hard wipe, then climb back up.
+            # Outdoor identity is the bit that fails after the scene change is
+            # already visible. Start with more of the face kept, and pull skin
+            # chroma back toward the seed before the check. Paste/duplicate
+            # still gets one hard wipe.
             edited = None
             reason = "start"
             tried_hard = False
-            for strength in ("moderate", "light", "edge"):
-                condition = break_studio_backdrop(image, request.type, strength=strength)
-                edited = self._one(condition, request)
-                reason = background_quality(image, edited)
+            ladder = ("light", "edge", "lock") if request.type == "background_out" else (
+                "moderate", "light", "edge", "lock"
+            )
+            for strength in ladder:
+                edited, reason = self._background_once(image, request, strength)
                 log.info("background attempt strength=%s reason=%s", strength, reason)
                 if reason == "ok":
                     break
                 if reason in {"duplicate-identity", "pixel-paste"} and not tried_hard:
                     tried_hard = True
-                    condition = break_studio_backdrop(image, request.type, strength="hard")
-                    edited = self._one(condition, request)
-                    reason = background_quality(image, edited)
+                    edited, reason = self._background_once(image, request, "hard")
                     log.info("background attempt strength=hard reason=%s", reason)
                     if reason == "ok":
                         break
@@ -200,15 +199,79 @@ class MiidImageEngine(ImageEngine):
                 raise EngineError(
                     f"background result failed quality check ({reason}); not uploading"
                 )
+        elif "+" in request.type:
+            # One Klein pass spends itself on the louder edit. Expression goes
+            # first, pose second while that expression is held, lighting last
+            # as pixels so a head turn cannot paint the light back out.
+            edited = self._staged_edit(image, spec)
         else:
             from gpu_worker.identity import loosen_reference
 
-            # Distilled 4-step Klein often leaves combined edits unchanged (-2).
-            # A loosened reference lets pose/lighting/expression move; identity
-            # restore still runs in encode when cosine falls under 0.6.
+            # Distilled 4-step Klein often leaves a single edit unchanged (-2).
+            # A loosened reference lets it move; identity restore still runs
+            # in encode when cosine falls under 0.6.
             condition = loosen_reference(image, request.intensity)
             edited = self._one(condition, request)
         return image, edited, request.type
+
+    def _background_once(self, seed, request, strength: str):
+        from gpu_worker.identity import background_quality, break_studio_backdrop, keep_skin_tone
+
+        condition = break_studio_backdrop(seed, request.type, strength=strength)
+        edited = self._one(condition, request)
+        if request.type == "background_out":
+            toned = keep_skin_tone(seed, edited)
+            toned_reason = background_quality(seed, toned, kind=request.type)
+            log.info("background skin-tone strength=%s reason=%s", strength, toned_reason)
+            if toned_reason == "ok":
+                return toned, "ok"
+        return edited, background_quality(seed, edited, kind=request.type)
+
+    def _staged_edit(self, image, spec: dict[str, Any]):
+        from gpu_worker.identity import loosen_reference, pose_landed
+        from gpu_worker.jobs import intensity_pairs, pose_retry_prompt
+
+        levels = dict(intensity_pairs(spec.get("variation_type") or "", spec.get("intensity") or ""))
+        current = image
+        keep_expr = False
+        if "expression_edit" in levels:
+            level = levels["expression_edit"]
+            # A light expression on a sharp reference does not move. Loosen
+            # one bin above "light" so the mouth can change, and let the
+            # prompt keep it a closed-mouth smile rather than a laugh.
+            loosen = {"light": "medium", "medium": "medium", "far": "far"}.get(level, level)
+            log.info("expression pass %s", level)
+            current = self._one(
+                loosen_reference(image, loosen),
+                image_request({"variation_type": "expression_edit", "intensity": level}),
+            )
+            keep_expr = True
+        if "pose_edit" in levels:
+            level = levels["pose_edit"]
+            src = current if keep_expr else image
+            # Holding a finished expression means a very small loosen. A full
+            # blur here is how the smile gets wiped by the head turn.
+            loosen = "hold" if keep_expr else {"light": "medium", "medium": "medium", "far": "far"}.get(level, level)
+            log.info("pose pass %s hold_expression=%s", level, keep_expr)
+            request = image_request(
+                {"variation_type": "pose_edit", "intensity": level},
+                keep_current_expression=keep_expr,
+            )
+            current = self._one(loosen_reference(src, loosen), request)
+            if not pose_landed(image, current, level):
+                log.info("pose missed %s; retrying", level)
+                retry = image_request(
+                    {"variation_type": "pose_edit", "intensity": level},
+                    keep_current_expression=keep_expr,
+                )
+                retry.description = pose_retry_prompt(level, keep_expression=keep_expr)
+                # Do not loosen harder while an expression is being held.
+                # Missing expression is the larger miss; a missed light pose is smaller.
+                retry_loosen = "hold" if keep_expr else "far"
+                current = self._one(loosen_reference(src, retry_loosen), retry)
+        # Lighting is applied in encode, after identity restore, so a swap
+        # cannot put the original light back and a pose pass cannot erase it.
+        return current
 
     def _one(self, image, request):
         results = self._generate(image, [request])
@@ -216,21 +279,26 @@ class MiidImageEngine(ImageEngine):
             raise EngineError("MIID returned no image")
         return results[0]["image"]
 
-    def encode(self, seed, edited, variation: str) -> bytes:
+    def encode(self, seed, edited, variation: str, spec: dict[str, Any] | None = None) -> bytes:
         # A background is a new photograph. Swapping the seed face back on
         # is the pasted portrait that scores -5. Screen and other face edits
         # still need identity >= 0.6 or the grader scores -3.
         if variation not in {"", "background_in", "background_out"}:
-            from gpu_worker.identity import restore_identity
+            from gpu_worker.identity import lock_attributes, restore_identity
 
+            drawn = edited
             edited = restore_identity(seed, edited)
+            # The swap puts the seed expression and the seed light back.
+            # Put the requested expression and lighting on after it.
+            if spec and variation != "screen_replay":
+                edited = lock_attributes(seed, edited, spec, drawn=drawn)
         out = io.BytesIO()
         edited.save(out, format="PNG")
         return out.getvalue()
 
     def generate(self, image_bytes: bytes, spec: dict[str, Any]) -> bytes:
         seed, edited, variation = self.render(image_bytes, spec)
-        return self.encode(seed, edited, variation)
+        return self.encode(seed, edited, variation, spec)
 
 
 class MissingVoiceEngine(VoiceEngine):

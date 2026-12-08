@@ -119,6 +119,11 @@ class FlowTest(unittest.TestCase):
         self.assertNotIn("near profile", request.description)
         self.assertIn("same background", request.description)
         self.assertIn("same lighting", request.description)
+        self.assertLess(
+            request.description.find("expression"),
+            request.description.find("pose"),
+        )
+        self.assertNotIn("same mouth", request.description)
 
     def test_file_client_reuses_a_deleted_input(self):
         from gpu_worker.fileclient import FileClient, FileClientError
@@ -219,9 +224,26 @@ class FlowTest(unittest.TestCase):
         self.assertIn("outdoor", prompt)
         self.assertIn("fully redraw", prompt)
         self.assertIn("daylight", prompt)
+        self.assertIn("skin tone", prompt)
         self.assertIn("same head angle", prompt)
         self.assertNotIn("side lighting", prompt)
         self.assertIn("do not paste", prompt)
+
+    def test_a_quiet_expression_is_stated_before_the_louder_edit(self):
+        from gpu_worker.jobs import face_prompt, pose_retry_prompt
+
+        prompt = face_prompt("lighting_edit+expression_edit", "far+light")
+        self.assertLess(prompt.find("closed-mouth"), prompt.find("hard key light"))
+        self.assertIn("expression change is mandatory", prompt)
+        self.assertIn("obvious even under the other, stronger edit", prompt)
+        self.assertNotIn("same mouth", prompt)
+        lighting_pose = face_prompt("lighting_edit+pose_edit", "medium+far")
+        self.assertIn("same eyes, nose, mouth", lighting_pose)
+        self.assertIn("same facial expression", lighting_pose)
+        retry = pose_retry_prompt("far", keep_expression=True)
+        self.assertIn("expression already in this picture", retry)
+        self.assertNotIn("same mouth", retry)
+        self.assertIn("same lighting", retry)
 
     def test_rejects_a_screen_with_one_cue(self):
         with self.assertRaises(JobError):
@@ -505,6 +527,77 @@ class IdentityRestoreTests(unittest.TestCase):
         self.assertEqual(light.size, seed.size)
         loose = loosen_reference(seed, "far")
         self.assertEqual(loose.size, seed.size)
+        held = loosen_reference(seed, "hold")
+        self.assertEqual(held.size, seed.size)
+
+    def test_outdoor_identity_floor_is_stricter_than_indoor(self):
+        from gpu_worker.identity import identity_floor
+
+        self.assertGreater(identity_floor("background_out"), identity_floor("background_in"))
+        self.assertGreater(identity_floor("background_in"), identity_floor(""))
+
+    def test_skin_tone_moves_the_face_and_leaves_the_corner(self):
+        import numpy as np
+        from PIL import Image
+
+        from gpu_worker.identity import keep_skin_tone
+
+        seed = Image.new("RGB", (40, 40), (210, 40, 40))
+        edited = Image.new("RGB", (40, 40), (40, 40, 210))
+        toned = keep_skin_tone(seed, edited, amount=0.55)
+        self.assertEqual(toned.size, edited.size)
+        self.assertEqual(toned.getpixel((0, 0)), (40, 40, 210))
+        center = toned.getpixel((20, 17))
+        self.assertGreater(center[0], edited.getpixel((20, 17))[0])
+        self.assertLess(center[2], edited.getpixel((20, 17))[2])
+        self.assertIsInstance(np.asarray(toned), np.ndarray)
+
+    def test_lighting_shifts_one_cheek_and_a_missed_smile_can_be_nudged(self):
+        import numpy as np
+        from PIL import Image
+
+        from gpu_worker.identity import (
+            apply_lighting,
+            lock_attributes,
+            nudge_smile,
+            pose_shift_enough,
+            restore_mouth,
+        )
+
+        gray = Image.new("RGB", (48, 64), (140, 140, 140))
+        lit = apply_lighting(gray, "medium", direction=1)
+        other = apply_lighting(gray, "medium", direction=-1)
+        self.assertEqual(lit.size, gray.size)
+        self.assertNotEqual(list(lit.getdata()), list(gray.getdata()))
+        self.assertNotEqual(list(lit.getdata()), list(other.getdata()))
+        # The corner is outside the face ellipse, so the backdrop stays.
+        self.assertEqual(lit.getpixel((0, 0)), (140, 140, 140))
+        locked = lock_attributes(
+            gray,
+            gray.copy(),
+            {"variation_type": "lighting_edit+pose_edit", "intensity": "far+light"},
+        )
+        self.assertNotEqual(list(locked.getdata()), list(gray.getdata()))
+
+        frontal = np.array([[20, 20], [40, 20], [30, 30], [24, 40], [36, 40]], dtype="float32")
+        turned = frontal.copy()
+        turned[2, 0] += 6
+        self.assertFalse(pose_shift_enough(frontal, frontal, "light"))
+        self.assertTrue(pose_shift_enough(frontal, turned, "light"))
+
+        grid = Image.new("RGB", (80, 80), (0, 0, 0))
+        for x in range(80):
+            for y in range(80):
+                grid.putpixel((x, y), (x * 3, y * 3, 40))
+        smiled = nudge_smile(grid, frontal, 0.15)
+        self.assertEqual(smiled.size, grid.size)
+        self.assertNotEqual(list(smiled.getdata()), list(grid.getdata()))
+        blank = Image.new("RGB", (80, 80), (0, 0, 0))
+        marked = blank.copy()
+        marked.putpixel((30, 40), (255, 0, 0))
+        restored = restore_mouth(marked, blank, kps=frontal)
+        self.assertEqual(restored.getpixel((0, 0)), (0, 0, 0))
+        self.assertGreater(restored.getpixel((30, 40))[0], 200)
 
 
 class SpeedTests(unittest.TestCase):

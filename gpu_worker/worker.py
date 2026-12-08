@@ -227,7 +227,7 @@ def serve(settings: Settings | None = None) -> None:
 
     def finish_image(job, seed, edited, variation: str, started: float) -> None:
         try:
-            png = image_engine.encode(seed, edited, variation)
+            png = image_engine.encode(seed, edited, variation, job["spec"])
             uploaded = files.put(png, "image/png", filename=f"{job['kind']}.png")
             result = {
                 "id": job["id"],

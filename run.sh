@@ -77,24 +77,41 @@ start_host_redis() {
   if ! is_local "$redis_url"; then
     return 0
   fi
-  if command -v redis-cli >/dev/null 2>&1 \
-    && redis-cli -h 127.0.0.1 -p 6379 ping 2>/dev/null | grep -qx PONG; then
-    return 0
-  fi
   if ! command -v redis-server >/dev/null 2>&1; then
     echo "redis-server is not installed and Docker is not available." >&2
     return 0
   fi
+  local redis_host redis_port redis_password
+  IFS=' ' read -r redis_host redis_port redis_password < <("$PYTHON" - <<'PY'
+import os
+from urllib.parse import urlparse
+parsed = urlparse(os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"))
+print(f"{parsed.hostname or '127.0.0.1'} {parsed.port or 6379} {parsed.password or ''}")
+PY
+)
+  local ping_args=(-h 127.0.0.1 -p "$redis_port")
+  if [[ -n "$redis_password" ]]; then
+    ping_args+=(-a "$redis_password")
+  fi
+  if command -v redis-cli >/dev/null 2>&1 \
+    && redis-cli "${ping_args[@]}" ping 2>/dev/null | grep -qx PONG; then
+    return 0
+  fi
   mkdir -p "$ROOT/data/redis"
-  redis-server \
-    --daemonize yes \
-    --bind 127.0.0.1 \
-    --port 6379 \
-    --protected-mode yes \
-    --appendonly yes \
-    --dir "$ROOT/data/redis" \
-    --pidfile "$ROOT/data/redis/redis.pid" \
+  local server_args=(
+    --daemonize yes
+    --bind 0.0.0.0
+    --port "$redis_port"
+    --protected-mode yes
+    --appendonly yes
+    --dir "$ROOT/data/redis"
+    --pidfile "$ROOT/data/redis/redis.pid"
     --logfile "$ROOT/data/redis/redis.log"
+  )
+  if [[ -n "$redis_password" ]]; then
+    server_args+=(--requirepass "$redis_password")
+  fi
+  redis-server "${server_args[@]}"
 }
 
 start_host_file_api() {
@@ -135,10 +152,10 @@ if is_local "$redis_url" || is_local "$file_api_url"; then
   fi
 fi
 
-# The miner serves files on 8088. Stay up and retry if that process is down
+# Stay up and retry if the file API or Redis is down
 # so PM2 does not mark the worker errored during a short outage.
 until "$PYTHON" -m gpu_worker check; do
-  echo "file API on port 8088 or Redis is not ready; retrying in 5s" >&2
+  echo "file API or Redis is not ready; retrying in 5s" >&2
   sleep 5
 done
 exec "$PYTHON" -m gpu_worker worker

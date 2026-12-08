@@ -135,19 +135,19 @@ _EDIT_LINE = {
         "light": (
             "Fully redraw this person in a new outdoor photograph. "
             "Open sky and daylight fill every edge. The white studio backdrop is gone. "
-            "Daylight color is on the skin and clothes. Same head angle and expression. "
+            "Keep this person's skin tone. Same head angle and expression. "
             "Do not paste, cut out, or leave a white halo around the head."
         ),
         "medium": (
             "Fully redraw this person outdoors in a different place. "
             "Sky and outdoor scenery surround them. No wall and no white studio left. "
-            "Sunlight colors the face. Same head angle and expression. "
+            "Daylight stays in the scene. Keep this person's skin tone. Same head angle and expression. "
             "Do not paste or cut out the original portrait."
         ),
         "far": (
             "Fully redraw this person in a different outdoor landscape. "
             "Wide sky and distant scenery fill the frame. No indoor wall remains. "
-            "Strong daylight colors the face. Same head angle and expression. "
+            "Daylight stays in the scene. Keep this person's skin tone. Same head angle and expression. "
             "Do not paste or cut out the original portrait."
         ),
     },
@@ -173,44 +173,57 @@ _EDIT_LINE = {
     },
     "lighting_edit": {
         "light": (
-            "Change the lighting in a way a viewer notices immediately: "
-            "a clear warm-to-cool color shift on the face, not a tiny tint."
+            "Change the lighting so one side of the face is visibly brighter and slightly warmer, "
+            "and the other side is cooler and a bit darker. Not a tiny tint."
         ),
         "medium": (
-            "Change the lighting clearly: the key light comes from a different side, "
-            "so one cheek is bright and the other is darker."
+            "Change the lighting clearly: the key light comes from one side, "
+            "so one cheek is bright and the other falls into a real shadow."
         ),
         "far": (
             "Change the lighting dramatically: a hard key light from one side and a deep "
-            "shadow on the other, obvious at a glance."
+            "shadow on the other, with a strong warm or cool cast, obvious at a glance."
         ),
     },
     "pose_edit": {
         "light": (
-            "Turn the head about 20 degrees so the pose is clearly not the original frontal angle."
+            "Turn the head about 20 degrees so the pose is clearly not the original frontal angle. "
+            "The nose leaves the center line. Both eyes stay visible. This is a small turn, not a three-quarter view."
         ),
         "medium": (
-            "Turn the head to a three-quarter view, clearly not frontal and not a profile."
+            "Turn the head about 35 degrees into a three-quarter view, clearly not frontal and not a profile. "
+            "One side of the face is clearly more visible."
         ),
         "far": (
-            "Turn the head to a near-profile, so one cheek and the ear dominate. "
+            "Turn the head about 55 degrees toward a near-profile, so one cheek and the ear dominate. "
             "This must not look like a small turn."
         ),
     },
     "expression_edit": {
         "light": (
-            "Change the expression so the mouth and eyes are clearly different from the original, "
-            "still a mild emotion but not the same face."
+            "Change the expression to a closed-mouth smile: the mouth corners lift, the cheeks rise, "
+            "and the eyes narrow slightly. A viewer must see a different expression at once. "
+            "This is not the original face and not a laugh."
         ),
         "medium": (
-            "Change the expression clearly to a different emotion that a viewer names at once."
+            "Change the expression to a clear smile with the upper teeth just visible. "
+            "The emotion must be nameable at a glance and must not read as the original expression."
         ),
         "far": (
-            "Change the expression strongly: a wide open-mouth smile or a deep frown that "
-            "cannot be read as the original expression."
+            "Change the expression strongly: a wide open-mouth laugh or a deep frown. "
+            "The mouth and the eyes cannot be read as the original expression."
         ),
     },
 }
+
+# Expression is the edit the grader drops when the other half is louder.
+_EDIT_PRIORITY = (
+    "expression_edit",
+    "lighting_edit",
+    "pose_edit",
+    "background_out",
+    "background_in",
+)
 
 
 def intensity_pairs(variation_type: str, intensity: str) -> list[tuple[str, str]]:
@@ -228,42 +241,144 @@ def intensity_pairs(variation_type: str, intensity: str) -> list[tuple[str, str]
     return pairs
 
 
-def face_prompt(variation_type: str, intensity: str, description: str = "", detail: str = "") -> str:
-    """One exact edit at the requested strength. Extra changes fail the grader."""
+def face_prompt(
+    variation_type: str,
+    intensity: str,
+    description: str = "",
+    detail: str = "",
+    *,
+    keep_current_expression: bool = False,
+) -> str:
+    """One exact edit at the requested strength. Extra changes fail the grader.
+
+    Expression is stated first. A combined prompt that leads with a far pose or
+    a hard key light is how a light expression disappears. "Same mouth" is not
+    used when the mouth is the edit: that line was cancelling the expression.
+    """
     pairs = intensity_pairs(variation_type, intensity)
     if not pairs:
         return "Same person. Do not change the photo."
-    lines = [_EDIT_LINE[part][level] for part, level in pairs if part in _EDIT_LINE]
+    ordered = sorted(
+        pairs,
+        key=lambda item: _EDIT_PRIORITY.index(item[0]) if item[0] in _EDIT_PRIORITY else 50,
+    )
     changed = {part for part, _level in pairs}
     if changed <= {"background_in", "background_out"}:
         # A pasted head on a new scene scores -5. The prompt asks for a new
         # photograph, and the lines above already name the place and the light.
+        lines = [_EDIT_LINE[part][level] for part, level in ordered if part in _EDIT_LINE]
+        del description, detail
         return " ".join(lines)
-    else:
-        held = []
-        if "pose_edit" not in changed:
-            held.append("the same head pose")
-        if "expression_edit" not in changed:
+    partner = "light"
+    for part, level in pairs:
+        if part == "expression_edit" or level not in INTENSITIES:
+            continue
+        if INTENSITIES.index(level) > INTENSITIES.index(partner):
+            partner = level
+    lines = []
+    for part, level in ordered:
+        if part not in _EDIT_LINE:
+            continue
+        line = _EDIT_LINE[part][level]
+        if (
+            part == "expression_edit"
+            and level in {"light", "medium"}
+            and partner in {"medium", "far"}
+        ):
+            line += " Make this expression obvious even under the other, stronger edit."
+        lines.append(line)
+    held = []
+    if "pose_edit" not in changed:
+        held.append("the same head pose")
+    if "expression_edit" not in changed:
+        if keep_current_expression:
+            held.append("the expression already in this picture")
+        else:
             held.append("the same facial expression")
-        if "lighting_edit" not in changed:
-            held.append("the same lighting")
-        if "background_in" not in changed and "background_out" not in changed:
-            held.append("the same background")
-        hold = "Keep " + ", ".join(held) + "." if held else ""
-    named = " and ".join(part.replace("_edit", "").replace("_", " ") for part, _level in pairs)
+    if "lighting_edit" not in changed:
+        held.append("the same lighting")
+    if "background_in" not in changed and "background_out" not in changed:
+        held.append("the same background")
+    hold = "Keep " + ", ".join(held) + "." if held else ""
+    extra = ""
+    if "expression_edit" in changed and len(changed) > 1:
+        extra = (
+            "The expression change is mandatory. It must stay readable after the other edit. "
+            "Do not return the mouth and the eyes to the original expression."
+        )
+    if keep_current_expression:
+        extra = (
+            "The mouth and the eyes stay as they are now. Do not restore a neutral expression. "
+            + extra
+        )
+    # "Same mouth" tells Klein to undo a smile. Identity stays on the features
+    # the requested edit is not allowed to replace.
+    if "expression_edit" in changed or keep_current_expression:
+        identity = (
+            "Same person, same identity. The nose, jaw, skin, and hair stay the same."
+        )
+    else:
+        identity = "Same person: same eyes, nose, mouth, jaw, skin, and hair."
+    named = " and ".join(
+        part.replace("_edit", "").replace("_", " ") for part, _level in ordered
+    )
     prompt = (
         f"Make only this edit: {named}. "
         + " ".join(lines)
         + " "
         + hold
-        + " Same person: same eyes, nose, mouth, jaw, skin, and hair. "
-        "Do not add glasses, a hat, a mask, or a head covering. "
+        + " "
+        + extra
+        + " "
+        + identity
+        + " Do not add glasses, a hat, a mask, or a head covering. "
         "Do not change anything that was not named."
     )
     # The validator's free text often asks for a second change. That second
     # change is what turns a matched edit into "Only that variation 0".
     del description, detail
     return " ".join(prompt.split())
+
+
+def pose_retry_prompt(intensity: str, *, keep_expression: bool) -> str:
+    """Second pose attempt. The first pass left the head too close to the seed."""
+    line = {
+        "light": (
+            "Turn the head a clear 20 degrees of yaw. The nose is off the center line. "
+            "Both eyes stay visible. Not a three-quarter view and not the original frontal pose."
+        ),
+        "medium": (
+            "Turn the head a clear 35 degrees, a true three-quarter view. "
+            "One eye is nearer the edge of the face. Not frontal and not a profile."
+        ),
+        "far": (
+            "Turn the head past 50 degrees into a near-profile. "
+            "One cheek and the ear dominate the silhouette. This is not a small turn."
+        ),
+    }.get(intensity, (
+        "Turn the head a clear 35 degrees, a true three-quarter view."
+    ))
+    if keep_expression:
+        held = (
+            "Keep the expression already in this picture. "
+            "The mouth and the eyes stay as they are now. Do not restore a neutral expression. "
+            "Same person, same identity. The nose, jaw, skin, and hair stay the same."
+        )
+    else:
+        held = (
+            "Keep the same facial expression. "
+            "Same person: same eyes, nose, mouth, jaw, skin, and hair."
+        )
+    return " ".join(
+        (
+            "Make only this edit: pose. "
+            + line
+            + " "
+            + held
+            + " Keep the same lighting and the same background. "
+            "Do not add glasses, a hat, a mask, or a head covering."
+        ).split()
+    )
 
 
 def strongest_intensity(value: str) -> str:
