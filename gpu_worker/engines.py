@@ -11,7 +11,6 @@ from __future__ import annotations
 import io
 import logging
 import math
-import random
 import shlex
 import struct
 import subprocess
@@ -26,10 +25,13 @@ from gpu_worker.jobs import face_prompt, strongest_intensity
 
 log = logging.getLogger("gpu_worker.engines")
 
-NOISE_AMPLITUDE = {
-    "none": 0.0,
-    "light": 0.03,
-    "high": 0.16,
+# Speech stays this many dB above the noise. Light is a room tone the words
+# sit on. High is a busy room or wind, and the words are still the louder part.
+# A fixed amplitude buried the whisper clips, because those are already quiet.
+NOISE_SNR_DB = {
+    "none": None,
+    "light": 20.0,
+    "high": 9.0,
 }
 
 
@@ -199,6 +201,17 @@ class MiidImageEngine(ImageEngine):
                 raise EngineError(
                     f"background result failed quality check ({reason}); not uploading"
                 )
+        elif request.type == "screen_replay":
+            # A FLUX screen prompt draws a new person and the grader scores
+            # identity under 0.1. Paint the cues onto the seed instead.
+            from gpu_worker.screen import apply_screen_replay
+
+            edited = apply_screen_replay(
+                image,
+                device=str(spec.get("device") or "phone"),
+                cues=list(spec.get("cues") or []),
+                detail=str(spec.get("detail") or spec.get("description") or ""),
+            )
         elif "+" in request.type:
             # One Klein pass spends itself on the louder edit. Expression goes
             # first, pose second while that expression is held, lighting last
@@ -228,8 +241,8 @@ class MiidImageEngine(ImageEngine):
         return edited, background_quality(seed, edited, kind=request.type)
 
     def _staged_edit(self, image, spec: dict[str, Any]):
-        from gpu_worker.identity import loosen_reference, pose_landed
-        from gpu_worker.jobs import intensity_pairs, pose_retry_prompt
+        from gpu_worker.identity import face_found, loosen_reference, pose_landed
+        from gpu_worker.jobs import intensity_pairs, pose_readable_prompt, pose_retry_prompt
 
         levels = dict(intensity_pairs(spec.get("variation_type") or "", spec.get("intensity") or ""))
         current = image
@@ -269,6 +282,19 @@ class MiidImageEngine(ImageEngine):
                 # Missing expression is the larger miss; a missed light pose is smaller.
                 retry_loosen = "hold" if keep_expr else "far"
                 current = self._one(loosen_reference(src, retry_loosen), retry)
+            if not face_found(current):
+                # A far turn that leaves zero faces is a -3. Pull back to a
+                # turn the detector can still see.
+                log.info("pose removed the face; retrying a readable turn")
+                readable = image_request(
+                    {"variation_type": "pose_edit", "intensity": level},
+                    keep_current_expression=keep_expr,
+                )
+                readable.description = pose_readable_prompt(level, keep_expression=keep_expr)
+                current = self._one(
+                    loosen_reference(src, "hold" if keep_expr else "light"),
+                    readable,
+                )
         # Lighting is applied in encode, after identity restore, so a swap
         # cannot put the original light back and a pose pass cannot erase it.
         return current
@@ -284,10 +310,14 @@ class MiidImageEngine(ImageEngine):
         # is the pasted portrait that scores -5. Screen and other face edits
         # still need identity >= 0.6 or the grader scores -3.
         if variation not in {"", "background_in", "background_out"}:
-            from gpu_worker.identity import lock_attributes, restore_identity
+            from gpu_worker.identity import correct_face_aspect, lock_attributes, restore_identity
 
             drawn = edited
             edited = restore_identity(seed, edited)
+            # Inswapper follows the target shape. A widened pose stays wide
+            # until this pass puts the seed face proportions back.
+            if spec and "pose_edit" in str(spec.get("variation_type") or ""):
+                edited = correct_face_aspect(seed, edited)
             # The swap puts the seed expression and the seed light back.
             # Put the requested expression and lighting on after it.
             if spec and variation != "screen_replay":
@@ -499,12 +529,49 @@ def build_engines(settings: Settings) -> tuple[ImageEngine, VoiceEngine]:
     return image, voice
 
 
+def _leak(white, coeff: float):
+    """Leaky integrator along time. High coeff is rumble; low coeff is air."""
+    import numpy as np
+
+    out = np.empty_like(white)
+    acc = np.zeros(white.shape[1], dtype=np.float32)
+    keep = float(coeff)
+    new = 1.0 - keep
+    for index in range(white.shape[0]):
+        acc = keep * acc + new * white[index]
+        out[index] = acc
+    return out
+
+
+def _shaped_noise(n_frames: int, channels: int, rate: int, level: str, noise_rms: float):
+    """Room tone for light. Wind plus street for high. Scaled under the voice."""
+    import numpy as np
+
+    rng = np.random.default_rng(1 if level == "light" else 2)
+    white = rng.standard_normal((n_frames, channels)).astype(np.float32)
+    if level == "light":
+        shaped = _leak(white, 0.985)
+    else:
+        rumble = _leak(white, 0.992)
+        air = white - _leak(white, 0.94)
+        t = np.arange(n_frames, dtype=np.float32) / max(rate, 1)
+        gust = 0.72 + 0.28 * np.sin(2 * math.pi * 0.7 * t) * np.sin(2 * math.pi * 2.3 * t)
+        shaped = (0.65 * rumble + 0.35 * air) * gust[:, None]
+    current = float(np.sqrt(np.mean(shaped ** 2))) or 1.0
+    return shaped * (noise_rms / current)
+
+
 def mix_noise(wav_bytes: bytes, level: str) -> bytes:
-    """Mix a noise floor under a 16-bit PCM WAV. Other encodings pass through."""
-    amplitude = NOISE_AMPLITUDE.get(level)
-    if amplitude is None:
+    """Mix background under a 16-bit PCM WAV. Other encodings pass through.
+
+    ``none`` is the original file. ``light`` and ``high`` are set from the
+    speech level, so a whisper is not covered by a noise floor sized for a shout.
+    """
+    import numpy as np
+
+    if level not in NOISE_SNR_DB:
         raise EngineError(f"unknown noise level {level!r}")
-    if amplitude == 0.0:
+    if NOISE_SNR_DB[level] is None:
         return wav_bytes
     try:
         with wave.open(io.BytesIO(wav_bytes), "rb") as src:
@@ -515,22 +582,21 @@ def mix_noise(wav_bytes: bytes, level: str) -> bytes:
     except wave.Error:
         log.warning("voice output is not PCM WAV; noise level %s was not applied", level)
         return wav_bytes
-    if width != 2 or not frames:
+    if width != 2 or not frames or channels < 1:
         log.warning("voice output is not 16-bit PCM; noise level %s was not applied", level)
         return wav_bytes
-    count = len(frames) // 2
-    samples = list(struct.unpack("<" + "h" * count, frames))
-    rng = random.Random(level)
-    mixed = []
-    for sample in samples:
-        noise = int(rng.uniform(-1.0, 1.0) * amplitude * 32767)
-        mixed.append(max(-32768, min(32767, sample + noise)))
+    audio = np.frombuffer(frames, dtype="<i2").astype(np.float32).reshape(-1, channels)
+    speech_rms = float(np.sqrt(np.mean(audio ** 2)))
+    if speech_rms < 1.0:
+        return wav_bytes
+    noise_rms = speech_rms / (10 ** (NOISE_SNR_DB[level] / 20.0))
+    mixed = np.clip(audio + _shaped_noise(audio.shape[0], channels, rate, level, noise_rms), -32768, 32767)
     out = io.BytesIO()
     with wave.open(out, "wb") as dst:
         dst.setnchannels(channels)
         dst.setsampwidth(2)
         dst.setframerate(rate)
-        dst.writeframes(struct.pack("<" + "h" * len(mixed), *mixed))
+        dst.writeframes(mixed.astype("<i2").tobytes())
     return out.getvalue()
 
 

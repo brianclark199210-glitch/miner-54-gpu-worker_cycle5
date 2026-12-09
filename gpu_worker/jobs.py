@@ -57,17 +57,38 @@ FACE_DEFAULT_DETAIL = {
 }
 
 VOICE_DEFAULT_DETAIL = {
-    "neutral": "Speak in a clear conversational delivery. Do not add an emotion.",
-    "surprised": "Speak with a sudden pitch rise and a surprised onset. Do not change the words.",
-    "excited": "Speak faster and brighter, with the energy held up. This is not surprise.",
-    "angry": "Speak louder and pressed, with harder consonants. This is not excited.",
-    "whisper": "Speak breathy and quiet, with very little pitch. The words must stay intelligible.",
+    "neutral": (
+        "Speak the challenge text in a clear, conversational delivery. "
+        "Keep the reference speaker. Do not add an emotion."
+    ),
+    "surprised": (
+        "Speak the same challenge text as the same speaker, with a sudden pitch rise "
+        "and a surprised onset. Do not change the words."
+    ),
+    "excited": (
+        "Speak the same challenge text as the same speaker, faster and brighter, "
+        "with the energy held up. This is not the same as surprise."
+    ),
+    "angry": (
+        "Speak the same challenge text as the same speaker, louder and pressed, "
+        "with harder consonants. This is not the same as excited."
+    ),
+    "whisper": (
+        "Speak the same challenge text as the same speaker, breathy and quiet, "
+        "with very little pitch. The words must still be intelligible."
+    ),
 }
 
 NOISE_DEFAULT_DETAIL = {
     "none": "No background noise. The voice is clean, as in a quiet room.",
-    "light": "Light background noise under the voice. The words stay easy to hear.",
-    "high": "High background noise under the voice. The words stay intelligible.",
+    "light": (
+        "Light background noise under the voice, such as a quiet room tone or distant chatter. "
+        "The words stay easy to hear."
+    ),
+    "high": (
+        "High background noise under the voice, such as a busy room, street, or wind. "
+        "The words stay intelligible."
+    ),
 }
 
 SCREEN_CUE_DETAIL = {
@@ -188,14 +209,18 @@ _EDIT_LINE = {
     "pose_edit": {
         "light": (
             "Turn the head about 20 degrees so the pose is clearly not the original frontal angle. "
-            "The nose leaves the center line. Both eyes stay visible. This is a small turn, not a three-quarter view."
+            "The nose leaves the center line. Both eyes stay visible. This is a small turn, not a three-quarter view. "
+            "Do not widen, squash, or crop the face."
         ),
         "medium": (
             "Turn the head about 35 degrees into a three-quarter view, clearly not frontal and not a profile. "
-            "One side of the face is clearly more visible."
+            "One side of the face is clearly more visible. Both eyes stay in the frame. "
+            "Do not widen, squash, or crop the face."
         ),
         "far": (
-            "Turn the head about 55 degrees toward a near-profile, so one cheek and the ear dominate. "
+            "Turn the head about 48 degrees into a near-profile. "
+            "One cheek is clearly larger, and the far eye is still partly visible. "
+            "Do not widen, squash, or stretch the face. Do not crop the head. "
             "This must not look like a small turn."
         ),
     },
@@ -267,6 +292,7 @@ def face_prompt(
         # A pasted head on a new scene scores -5. The prompt asks for a new
         # photograph, and the lines above already name the place and the light.
         lines = [_EDIT_LINE[part][level] for part, level in ordered if part in _EDIT_LINE]
+        lines.append("The face stays large in the frame, well above a tenth of the picture.")
         del description, detail
         return " ".join(lines)
     partner = "light"
@@ -340,24 +366,7 @@ def face_prompt(
     return " ".join(prompt.split())
 
 
-def pose_retry_prompt(intensity: str, *, keep_expression: bool) -> str:
-    """Second pose attempt. The first pass left the head too close to the seed."""
-    line = {
-        "light": (
-            "Turn the head a clear 20 degrees of yaw. The nose is off the center line. "
-            "Both eyes stay visible. Not a three-quarter view and not the original frontal pose."
-        ),
-        "medium": (
-            "Turn the head a clear 35 degrees, a true three-quarter view. "
-            "One eye is nearer the edge of the face. Not frontal and not a profile."
-        ),
-        "far": (
-            "Turn the head past 50 degrees into a near-profile. "
-            "One cheek and the ear dominate the silhouette. This is not a small turn."
-        ),
-    }.get(intensity, (
-        "Turn the head a clear 35 degrees, a true three-quarter view."
-    ))
+def _pose_hold(line: str, keep_expression: bool) -> str:
     if keep_expression:
         held = (
             "Keep the expression already in this picture. "
@@ -379,6 +388,42 @@ def pose_retry_prompt(intensity: str, *, keep_expression: bool) -> str:
             "Do not add glasses, a hat, a mask, or a head covering."
         ).split()
     )
+
+
+def pose_readable_prompt(intensity: str, *, keep_expression: bool) -> str:
+    """Used when the turn removed the face. A missing face scores as no person."""
+    line = (
+        "Turn the head only enough that both eyes and the whole head stay in the frame. "
+        "One cheek may be more visible. Do not widen, squash, stretch, or crop the face. "
+        "The result must still be one clear passport face of the same person."
+    )
+    if intensity == "far":
+        line = (
+            "Turn the head about 40 degrees with both eyes still visible and the whole head in frame. "
+            "Do not widen, squash, stretch, or crop the face."
+        )
+    return _pose_hold(line, keep_expression)
+
+
+def pose_retry_prompt(intensity: str, *, keep_expression: bool) -> str:
+    """Second pose attempt. The first pass left the head too close to the seed."""
+    line = {
+        "light": (
+            "Turn the head a clear 20 degrees of yaw. The nose is off the center line. "
+            "Both eyes stay visible. Not a three-quarter view and not the original frontal pose."
+        ),
+        "medium": (
+            "Turn the head a clear 35 degrees, a true three-quarter view. "
+            "One eye is nearer the edge of the face. Not frontal and not a profile."
+        ),
+        "far": (
+            "Turn the head about 48 degrees. One cheek is larger and the far eye stays partly visible. "
+            "Do not widen, squash, or crop the face. This is not a small turn."
+        ),
+    }.get(intensity, (
+        "Turn the head a clear 35 degrees, a true three-quarter view."
+    ))
+    return _pose_hold(line, keep_expression)
 
 
 def strongest_intensity(value: str) -> str:

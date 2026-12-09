@@ -38,6 +38,35 @@ def _wav_bytes() -> bytes:
     return buffer.getvalue()
 
 
+def _pcm_samples(blob: bytes):
+    import numpy as np
+
+    with wave.open(io.BytesIO(blob), "rb") as src:
+        frames = src.readframes(src.getnframes())
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32)
+
+
+def _difference_wav(left: bytes, right: bytes) -> bytes:
+    import numpy as np
+
+    diff = np.clip(_pcm_samples(left) - _pcm_samples(right), -32768, 32767).astype("<i2")
+    out = io.BytesIO()
+    with wave.open(out, "wb") as dst:
+        dst.setnchannels(1)
+        dst.setsampwidth(2)
+        dst.setframerate(8000)
+        dst.writeframes(diff.tobytes())
+    return out.getvalue()
+
+
+def _zero_crossings(samples) -> int:
+    import numpy as np
+
+    signs = np.sign(samples)
+    signs[signs == 0] = 1
+    return int(np.sum(signs[1:] * signs[:-1] < 0))
+
+
 class FlowTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.id().replace(".", "_"))
@@ -228,6 +257,7 @@ class FlowTest(unittest.TestCase):
         self.assertIn("same head angle", prompt)
         self.assertNotIn("side lighting", prompt)
         self.assertIn("do not paste", prompt)
+        self.assertIn("face stays large", prompt)
 
     def test_a_quiet_expression_is_stated_before_the_louder_edit(self):
         from gpu_worker.jobs import face_prompt, pose_retry_prompt
@@ -336,9 +366,94 @@ class FlowTest(unittest.TestCase):
             client.fetch(self.queue.get_result(job_ids[0]))
 
     def test_noise_changes_a_pcm_wav(self):
+        import wave
+
+        import numpy as np
+
         clean = _wav_bytes()
         self.assertEqual(mix_noise(clean, "none"), clean)
         self.assertNotEqual(mix_noise(clean, "high"), clean)
+        light = mix_noise(clean, "light")
+        high = mix_noise(clean, "high")
+
+        def rms(blob: bytes) -> float:
+            with wave.open(io.BytesIO(blob), "rb") as src:
+                frames = src.readframes(src.getnframes())
+            samples = np.frombuffer(frames, dtype="<i2").astype(np.float32)
+            return float(np.sqrt(np.mean(samples ** 2)))
+
+        speech = rms(clean)
+        # Residual is the noise. Light stays further under the voice than high.
+        light_noise = rms(_difference_wav(clean, light))
+        high_noise = rms(_difference_wav(clean, high))
+        self.assertLess(light_noise, speech / 8)
+        self.assertGreater(high_noise, light_noise)
+        self.assertLess(high_noise, speech / 2)
+
+    def test_style_keeps_a_small_emotion_on_the_same_voice(self):
+        import importlib.util
+        import math
+        import struct
+        import tempfile
+        import wave
+
+        import numpy as np
+
+        path = Path(__file__).resolve().parents[1] / "scripts" / "voice_clone.py"
+        spec = importlib.util.spec_from_file_location("voice_clone", path)
+        voice_clone = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(voice_clone)
+
+        def sine(folder: Path, name: str) -> Path:
+            rate = 16000
+            n = int(rate * 0.5)
+            samples = [
+                int(8000 * math.sin(2 * math.pi * 200 * (i / rate)))
+                for i in range(n)
+            ]
+            out = folder / name
+            with wave.open(str(out), "wb") as dst:
+                dst.setnchannels(1)
+                dst.setsampwidth(2)
+                dst.setframerate(rate)
+                dst.writeframes(struct.pack("<" + "h" * len(samples), *samples))
+            return out
+
+        def load(file: Path):
+            with wave.open(str(file), "rb") as src:
+                frames = src.readframes(src.getnframes())
+            return np.frombuffer(frames, dtype="<i2").astype(np.float32)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            original = load(sine(root, "neutral.wav"))
+            neutral = sine(root, "plain.wav")
+            voice_clone._style_wav(str(neutral), "neutral")
+            self.assertTrue(np.array_equal(load(neutral), original))
+
+            surprised = sine(root, "surprised.wav")
+            voice_clone._style_wav(str(surprised), "surprised")
+            onset = load(surprised)[: int(0.12 * 16000)]
+            # A pitch rise adds zero crossings on the onset. The tail stays.
+            self.assertGreater(_zero_crossings(onset), _zero_crossings(original[: len(onset)]))
+
+            whisper = sine(root, "whisper.wav")
+            voice_clone._style_wav(str(whisper), "whisper")
+            whispered = load(whisper)
+            self.assertLess(float(np.sqrt(np.mean(whispered ** 2))), 0.7 * float(np.sqrt(np.mean(original ** 2))))
+            self.assertGreater(float(np.max(np.abs(whispered))), 500)
+
+            excited = sine(root, "excited.wav")
+            voice_clone._style_wav(str(excited), "excited")
+            angry = sine(root, "angry.wav")
+            voice_clone._style_wav(str(angry), "angry")
+            self.assertFalse(np.array_equal(load(excited), original))
+            self.assertLess(float(np.max(np.abs(load(angry)))), 20000)
+            self.assertLess(
+                voice_clone.SPEED["excited"] - 1.0,
+                0.12,
+            )
+            self.assertGreater(voice_clone.SPEED["whisper"], 0.9)
 
     def test_crash_returns_the_job_to_its_queue(self):
         class Boom:
@@ -598,6 +713,47 @@ class IdentityRestoreTests(unittest.TestCase):
         restored = restore_mouth(marked, blank, kps=frontal)
         self.assertEqual(restored.getpixel((0, 0)), (0, 0, 0))
         self.assertGreater(restored.getpixel((30, 40))[0], 200)
+
+    def test_screen_replay_paints_cues_on_the_seed(self):
+        from PIL import Image
+
+        from gpu_worker.screen import apply_screen_replay
+
+        seed = Image.new("RGB", (80, 100), (140, 120, 100))
+        out = apply_screen_replay(
+            seed,
+            device="phone",
+            cues=["moire_pixel_grid", "edge_crop_cues", "gamma_contrast_shift"],
+        )
+        self.assertEqual(out.size, seed.size)
+        self.assertNotEqual(out.getpixel((40, 50)), seed.getpixel((40, 50)))
+        self.assertLess(sum(out.getpixel((0, 0))), 80)
+
+    def test_a_widened_face_box_is_pulled_back(self):
+        from PIL import Image
+
+        from gpu_worker.identity import correct_face_aspect
+
+        seed = Image.new("RGB", (80, 80), (20, 20, 20))
+        edited = seed.copy()
+        for x in range(10, 60):
+            for y in range(20, 50):
+                edited.putpixel((x, y), (min(255, x * 4), 40, 40))
+        widened = correct_face_aspect(
+            seed,
+            edited,
+            seed_box=(20, 20, 40, 50),
+            edit_box=(10, 20, 60, 50),
+        )
+        self.assertEqual(widened.size, edited.size)
+        self.assertNotEqual(list(widened.getdata()), list(edited.getdata()))
+        untouched = correct_face_aspect(
+            seed,
+            edited,
+            seed_box=(10, 20, 40, 50),
+            edit_box=(10, 20, 40, 50),
+        )
+        self.assertEqual(list(untouched.getdata()), list(edited.getdata()))
 
 
 class SpeedTests(unittest.TestCase):

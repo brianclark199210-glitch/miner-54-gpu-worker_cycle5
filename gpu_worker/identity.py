@@ -360,6 +360,104 @@ def pose_shift_enough(seed_kps, edit_kps, intensity: str) -> bool:
     return abs(yaw_from_kps(edit_kps) - yaw_from_kps(seed_kps)) >= need
 
 
+def face_found(image: Image.Image) -> bool:
+    """False only when the detector ran and saw no face.
+
+    A missing model must not force another FLUX pass.
+    """
+    try:
+        app, _swapper = _models()
+    except Exception:
+        return True
+    if app.get(_bgr(_for_score(image))):
+        return True
+    return bool(app.get(_bgr(image)))
+
+
+def correct_face_aspect(
+    seed: Image.Image,
+    edited: Image.Image,
+    *,
+    seed_box: tuple[int, int, int, int] | None = None,
+    edit_box: tuple[int, int, int, int] | None = None,
+    limit: float = 0.10,
+) -> Image.Image:
+    """Undo a pose that widened the face instead of turning it.
+
+    The grader calls a face 27% wider than the seed a severe distortion.
+    Ten percent is the room we allow before squashing the box back.
+    """
+    if seed_box is None:
+        seed_box = _bbox(seed)
+    if edit_box is None:
+        edit_box = _bbox(edited)
+    if seed_box is None or edit_box is None:
+        return edited
+    seed_w = max(1.0, float(seed_box[2] - seed_box[0]))
+    seed_h = max(1.0, float(seed_box[3] - seed_box[1]))
+    edit_w = max(1.0, float(edit_box[2] - edit_box[0]))
+    edit_h = max(1.0, float(edit_box[3] - edit_box[1]))
+    seed_aspect = seed_w / seed_h
+    edit_aspect = edit_w / edit_h
+    delta = abs(edit_aspect - seed_aspect) / seed_aspect
+    if delta <= limit:
+        log.info("face aspect delta=%.3f kept", delta)
+        return edited
+    scale = seed_aspect / edit_aspect
+    log.info("face aspect delta=%.3f scale_x=%.3f", delta, scale)
+    return _scale_box_x(edited, edit_box, scale)
+
+
+def _bbox(image: Image.Image) -> tuple[int, int, int, int] | None:
+    try:
+        app, _swapper = _models()
+    except Exception:
+        return None
+    faces = app.get(_bgr(_for_score(image)))
+    score = _for_score(image)
+    if not faces:
+        faces = app.get(_bgr(image))
+        score = image
+        if not faces:
+            return None
+    face = _largest(faces)
+    x1, y1, x2, y2 = [float(v) for v in face.bbox]
+    sx = image.size[0] / max(score.size[0], 1)
+    sy = image.size[1] / max(score.size[1], 1)
+    return (int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy))
+
+
+def _scale_box_x(image: Image.Image, box: tuple[int, int, int, int], scale: float) -> Image.Image:
+    import numpy as np
+
+    arr = np.asarray(image.convert("RGB"), dtype=np.float32)
+    height, width = arr.shape[:2]
+    x1 = max(0, min(width - 1, int(box[0])))
+    y1 = max(0, min(height - 1, int(box[1])))
+    x2 = max(x1 + 1, min(width, int(box[2])))
+    y2 = max(y1 + 1, min(height, int(box[3])))
+    patch = arr[y1:y2, x1:x2]
+    patch_h, patch_w = patch.shape[:2]
+    if patch_w < 4 or patch_h < 4:
+        return image
+    center = (patch_w - 1) / 2.0
+    src = np.clip((np.arange(patch_w, dtype=np.float32) - center) / max(scale, 0.05) + center, 0, patch_w - 1)
+    left = np.floor(src).astype(np.int32)
+    right = np.minimum(left + 1, patch_w - 1)
+    frac = (src - left)[None, :, None]
+    warped = patch[:, left] * (1.0 - frac) + patch[:, right] * frac
+    feather = max(2, int(0.08 * min(patch_w, patch_h)))
+    mask = np.ones((patch_h, patch_w), dtype=np.float32)
+    ramp = np.linspace(0.0, 1.0, feather, dtype=np.float32)
+    mask[:, :feather] *= ramp
+    mask[:, -feather:] *= ramp[::-1]
+    mask[:feather, :] *= ramp[:, None]
+    mask[-feather:, :] *= ramp[::-1, None]
+    mixed = patch * (1.0 - mask[..., None]) + warped * mask[..., None]
+    arr[y1:y2, x1:x2] = mixed
+    return Image.fromarray(np.clip(arr, 0, 255).astype("uint8"), "RGB")
+
+
 def pose_landed(seed: Image.Image, edited: Image.Image, intensity: str) -> bool:
     """False only when both faces have landmarks and the head barely turned.
 

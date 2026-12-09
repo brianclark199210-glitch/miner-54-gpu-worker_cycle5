@@ -2,8 +2,9 @@
 """Clone a reference WAV with XTTS and write one styled clip.
 
 The worker passes the spoken text in a file. This process does not put that
-text on its own command line. Style changes speed only, so the words stay
-the words the validator asked for. Background noise is mixed by the worker.
+text on its own command line. The words stay the challenge text. Style is a
+small speed change plus a light PCM pass, so the reference speaker remains
+the same person. Background noise is mixed by the worker, under the voice.
 """
 
 from __future__ import annotations
@@ -35,70 +36,131 @@ def _install_xtts_cache_fix() -> None:
         return original(self, *args, **kwargs)
 
     gpt_inference.GPT2InferenceModel.forward = forward
-# Speed alone was too subtle for the grader. Pair it with a PCM style pass.
+# Stay near 1.0. XTTS speed rescales the whole latent, and a large swing
+# (the old 0.78–1.28 range) is a different voice. Emotion is the PCM pass.
 SPEED = {
     "neutral": 1.0,
-    "surprised": 1.14,
-    "excited": 1.28,
-    "angry": 0.86,
-    "whisper": 0.78,
+    "surprised": 1.02,
+    "excited": 1.08,
+    "angry": 0.97,
+    "whisper": 0.96,
 }
+# Lower sampling temperature keeps the clone on the reference speaker.
+TEMPERATURE = 0.55
+TOP_P = 0.80
+TOP_K = 40
 
 
-def _style_wav(path: str, variation: str) -> None:
-    """Make each emotion obvious on the wire after XTTS writes the clip."""
-    import array
+def _read_pcm(path: str):
     import wave
+
+    import numpy as np
 
     with wave.open(path, "rb") as src:
         channels = src.getnchannels()
         width = src.getsampwidth()
         rate = src.getframerate()
         frames = src.readframes(src.getnframes())
-    if width != 2 or not frames:
+    if width != 2 or not frames or channels < 1:
+        return None
+    samples = np.frombuffer(frames, dtype="<i2").astype(np.float32).copy()
+    return samples.reshape(-1, channels), rate
+
+
+def _write_pcm(path: str, audio, rate: int) -> None:
+    import wave
+
+    import numpy as np
+
+    clipped = np.clip(np.rint(audio), -32768, 32767).astype("<i2")
+    with wave.open(path, "wb") as dst:
+        dst.setnchannels(audio.shape[1])
+        dst.setsampwidth(2)
+        dst.setframerate(rate)
+        dst.writeframes(clipped.tobytes())
+
+
+def _lowpass(audio, coeff: float):
+    import numpy as np
+
+    out = np.empty_like(audio)
+    acc = np.zeros(audio.shape[1], dtype=np.float32)
+    for index in range(audio.shape[0]):
+        acc = coeff * acc + (1.0 - coeff) * audio[index]
+        out[index] = acc
+    return out
+
+
+def _pitch_up_inplace(audio, rate: int, semitones: float, seconds: float) -> None:
+    """Raise pitch on the onset only. The rest of the clip stays the clone."""
+    import numpy as np
+
+    frames = audio.shape[0]
+    onset = min(frames, max(8, int(seconds * rate)))
+    ratio = 2.0 ** (semitones / 12.0)
+    source = audio[:onset]
+    positions = np.clip(np.arange(onset, dtype=np.float32) * ratio, 0, onset - 1)
+    left = np.floor(positions).astype(np.int32)
+    right = np.minimum(left + 1, onset - 1)
+    frac = (positions - left)[:, None]
+    shifted = source[left] * (1.0 - frac) + source[right] * frac
+    fade = min(onset // 3, max(1, int(0.04 * rate)))
+    if fade > 0:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, None]
+        shifted[-fade:] = shifted[-fade:] * (1.0 - ramp) + source[-fade:] * ramp
+    audio[:onset] = shifted
+
+
+def _style_wav(path: str, variation: str) -> None:
+    """Mark the named emotion without replacing the speaker.
+
+    Surprise is a short pitch rise at the onset. Excited is a little faster
+    (from SPEED) and brighter for the whole clip. Angry is pressed and a bit
+    harder in the consonants, not brighter. Whisper is quieter and breathy,
+    with the words still present.
+    """
+    import numpy as np
+
+    loaded = _read_pcm(path)
+    if loaded is None:
         return
-    samples = array.array("h")
-    samples.frombytes(frames)
-    n = len(samples)
-    if n == 0:
+    audio, rate = loaded
+    if audio.size == 0 or variation in {"", "neutral"}:
         return
 
-    def clip(value: float) -> int:
-        return max(-32768, min(32767, int(value)))
-
-    out = array.array("h", samples)
-    if variation == "whisper":
-        # Quieter and darker so whisper is not just a slow neutral.
-        for i, sample in enumerate(samples):
-            prev = samples[i - channels] if i >= channels else sample
-            low = 0.65 * sample + 0.35 * prev
-            out[i] = clip(low * 0.52)
-    elif variation == "angry":
-        for i, sample in enumerate(samples):
-            boosted = sample * 1.35
-            # Soft clip keeps the pressed, loud character without hard wrap.
-            if boosted > 24000:
-                boosted = 24000 + (boosted - 24000) * 0.25
-            elif boosted < -24000:
-                boosted = -24000 + (boosted + 24000) * 0.25
-            out[i] = clip(boosted)
+    if variation == "surprised":
+        _pitch_up_inplace(audio, rate, semitones=2.5, seconds=0.18)
     elif variation == "excited":
-        for i, sample in enumerate(samples):
-            out[i] = clip(sample * 1.18)
-    elif variation == "surprised":
-        # Brighter onset, then settle — marks surprise vs plain speed-up.
-        onset = max(channels, int(0.12 * n))
-        for i, sample in enumerate(samples):
-            gain = 1.35 if i < onset else 1.05
-            out[i] = clip(sample * gain)
+        # High shelf across the whole clip: energy held up, not a surprise onset.
+        bright = audio + 0.22 * (audio - _lowpass(audio, 0.90))
+        audio[:] = bright * 1.06
+    elif variation == "angry":
+        peak = float(np.max(np.abs(audio))) or 1.0
+        threshold = 0.45 * peak
+        env = np.zeros(audio.shape[1], dtype=np.float32)
+        pressed = np.empty_like(audio)
+        for index, frame in enumerate(audio):
+            level = np.abs(frame)
+            env = np.maximum(0.20 * env + 0.80 * level, 0.992 * env)
+            gain = np.ones(audio.shape[1], dtype=np.float32)
+            hot = env > threshold
+            gain[hot] = (threshold + (env[hot] - threshold) / 1.8) / np.maximum(env[hot], 1.0)
+            pressed[index] = frame * gain
+        edge = pressed - _lowpass(pressed, 0.82)
+        audio[:] = pressed * 1.12 + edge * 0.14
+    elif variation == "whisper":
+        quiet = audio * 0.55
+        softened = 0.88 * quiet + 0.12 * _lowpass(quiet, 0.72)
+        speech_rms = float(np.sqrt(np.mean(softened ** 2)))
+        rng = np.random.default_rng(len(softened) + 17)
+        white = rng.standard_normal(softened.shape).astype(np.float32)
+        breath = white - _lowpass(white, 0.65)
+        breath_rms = float(np.sqrt(np.mean(breath ** 2))) or 1.0
+        audio[:] = softened + breath * (0.18 * speech_rms / breath_rms)
     else:
         return
 
-    with wave.open(path, "wb") as dst:
-        dst.setnchannels(channels)
-        dst.setsampwidth(width)
-        dst.setframerate(rate)
-        dst.writeframes(out.tobytes())
+    _write_pcm(path, audio, rate)
 
 
 def _speak(tts, text: str, ref: str, out: str, variation: str, language: str) -> None:
@@ -111,6 +173,9 @@ def _speak(tts, text: str, ref: str, out: str, variation: str, language: str) ->
         language=language,
         file_path=out,
         speed=speed,
+        temperature=TEMPERATURE,
+        top_p=TOP_P,
+        top_k=TOP_K,
     )
     if not Path(out).is_file():
         raise RuntimeError("XTTS did not write the output wav")
